@@ -60,7 +60,16 @@ jobs:
         run: |
           if [ ! -f app/google-services.json ]; then
             if [ -n "$GOOGLE_SERVICES_JSON" ]; then
-              printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+              TRIMMED="$(printf '%s' "$GOOGLE_SERVICES_JSON" | tr -d '\r' | sed -e 's/^[[:space:]]*//')"
+              case "$TRIMMED" in
+                \{*)
+                  printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+                  ;;
+                *)
+                  printf '%s' "$GOOGLE_SERVICES_JSON" | tr -d '[:space:]' | base64 -d > app/google-services.json
+                  ;;
+              esac
+              python3 -m json.tool app/google-services.json >/dev/null
             else
               echo "::error::app/google-services.json is missing. Commit app/google-services.json or add it as a GitHub Actions secret named GOOGLE_SERVICES_JSON."
               exit 1

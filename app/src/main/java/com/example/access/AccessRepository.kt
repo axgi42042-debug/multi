@@ -13,6 +13,7 @@ import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
@@ -80,6 +81,15 @@ class AccessRepository(
         )
     }
 
+    private fun isTransientFirestoreFailure(error: Throwable): Boolean {
+        val root = extractFirestoreRootError(error)
+        return root is FirebaseFirestoreException && (
+            root.code == FirebaseFirestoreException.Code.UNAVAILABLE ||
+                root.code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ||
+                root.code == FirebaseFirestoreException.Code.ABORTED
+            )
+    }
+
     suspend fun ensureUserProfileAndSyncServerClock(deviceFingerprint: String): Result<ServerSyncSnapshot> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}"
         return try {
@@ -91,61 +101,78 @@ class AccessRepository(
             val userRef = db.collection("users").document(uid)
             docPath = userRef.path
 
-            val initialSnap = userRef.get(Source.SERVER).awaitTask()
-            if (!initialSnap.exists()) {
-                val createPayload = mapOf(
-                    "userId" to uid,
-                    "email" to email,
-                    "displayName" to displayName,
-                    "blocked" to false,
-                    "deviceId" to deviceFingerprint,
-                    "activeLicenseKey" to "",
-                    "licenseDurationDays" to 0L,
-                    "lastSeenServerAt" to FieldValue.serverTimestamp(),
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                userRef.set(createPayload).awaitTask()
-            } else {
-                val existingDeviceId = initialSnap.getString("deviceId").orEmpty()
-                val isBlocked = initialSnap.getBoolean("blocked") == true
-                if (existingDeviceId.isBlank() && !isBlocked) {
-                    userRef.update(
-                        mapOf(
-                            "deviceId" to deviceFingerprint,
-                            "lastSeenServerAt" to FieldValue.serverTimestamp(),
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    ).awaitTask()
-                } else {
-                    userRef.update(
-                        mapOf(
+            var lastAttemptError: Exception? = null
+            var syncedSnapshot: ServerSyncSnapshot? = null
+
+            for (attempt in 0..1) {
+                try {
+                    val initialSnap = userRef.get(Source.SERVER).awaitTask()
+                    if (!initialSnap.exists()) {
+                        val createPayload = mapOf(
+                            "userId" to uid,
                             "email" to email,
                             "displayName" to displayName,
+                            "blocked" to false,
+                            "deviceId" to deviceFingerprint,
+                            "activeLicenseKey" to "",
+                            "licenseDurationDays" to 0L,
                             "lastSeenServerAt" to FieldValue.serverTimestamp(),
+                            "createdAt" to FieldValue.serverTimestamp(),
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
-                    ).awaitTask()
+                        userRef.set(createPayload).awaitTask()
+                    } else {
+                        val existingDeviceId = initialSnap.getString("deviceId").orEmpty()
+                        val isBlocked = initialSnap.getBoolean("blocked") == true
+                        if (existingDeviceId.isBlank() && !isBlocked) {
+                            userRef.update(
+                                mapOf(
+                                    "deviceId" to deviceFingerprint,
+                                    "lastSeenServerAt" to FieldValue.serverTimestamp(),
+                                    "updatedAt" to FieldValue.serverTimestamp()
+                                )
+                            ).awaitTask()
+                        } else {
+                            userRef.update(
+                                mapOf(
+                                    "email" to email,
+                                    "displayName" to displayName,
+                                    "lastSeenServerAt" to FieldValue.serverTimestamp(),
+                                    "updatedAt" to FieldValue.serverTimestamp()
+                                )
+                            ).awaitTask()
+                        }
+                    }
+
+                    val freshServerSnap = userRef.get(Source.SERVER).awaitTask()
+                    val record = freshServerSnap.toObject(
+                        UserAccessRecord::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.NONE
+                    ) ?: throw IllegalStateException("Failed to deserialize user access profile.")
+
+                    val serverNowSeconds = freshServerSnap.getTimestamp("lastSeenServerAt")?.seconds
+                        ?: throw IllegalStateException("Server timestamp unavailable.")
+                    val anchorElapsedSeconds = SystemClock.elapsedRealtime() / 1000L
+
+                    syncedSnapshot = ServerSyncSnapshot(
+                        record = record,
+                        serverNowSeconds = serverNowSeconds,
+                        anchorElapsedSeconds = anchorElapsedSeconds
+                    )
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastAttemptError = e
+                    if (attempt == 0 && isTransientFirestoreFailure(e)) {
+                        delay(350L)
+                    } else {
+                        throw e
+                    }
                 }
             }
 
-            val freshServerSnap = userRef.get(Source.SERVER).awaitTask()
-            val record = freshServerSnap.toObject(
-                UserAccessRecord::class.java,
-                DocumentSnapshot.ServerTimestampBehavior.NONE
-            ) ?: throw IllegalStateException("Failed to deserialize user access profile.")
-
-            val serverNowSeconds = freshServerSnap.getTimestamp("lastSeenServerAt")?.seconds
-                ?: throw IllegalStateException("Server timestamp unavailable.")
-            val anchorElapsedSeconds = SystemClock.elapsedRealtime() / 1000L
-
-            Result.success(
-                ServerSyncSnapshot(
-                    record = record,
-                    serverNowSeconds = serverNowSeconds,
-                    anchorElapsedSeconds = anchorElapsedSeconds
-                )
-            )
+            Result.success(syncedSnapshot ?: throw (lastAttemptError ?: IllegalStateException("Sync failed")))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -154,7 +181,7 @@ class AccessRepository(
         }
     }
 
-    suspend fun redeemLicenseKey(rawKey: String, deviceFingerprint: String): Result<Int> {
+    suspend fun redeemLicenseKey(rawKey: String, deviceFingerprint: String): Result<RedeemLicenseResult> {
         val normalizedKey = LicenseCatalog.normalizeKey(rawKey)
         var docPath = "license_keys/$normalizedKey"
         return try {
@@ -170,81 +197,136 @@ class AccessRepository(
             val keyRef = db.collection("license_keys").document(normalizedKey)
             docPath = keyRef.path
 
-            val redeemedDays = db.runTransaction { transaction ->
-                val userSnap = transaction.get(userRef)
-                if (!userSnap.exists()) {
-                    throw IllegalStateException("User profile not initialized. Please retry.")
-                }
-                if (userSnap.getBoolean("blocked") == true) {
-                    throw IllegalStateException("Your account is blocked by admin.")
-                }
+            // Ensure user profile exists on server before running atomic redemption transaction
+            val preCheckSnap = userRef.get(Source.SERVER).awaitTask()
+            if (!preCheckSnap.exists()) {
+                ensureUserProfileAndSyncServerClock(deviceFingerprint).getOrThrow()
+            }
 
-                val keySnap = transaction.get(keyRef)
-                val durationDays: Long = if (keySnap.exists()) {
-                    val alreadyUsed = keySnap.getBoolean("used") == true
-                    if (alreadyUsed) {
-                        throw IllegalStateException("This license key has already been used.")
-                    }
-                    val days = keySnap.getLong("durationDays") ?: 0L
-                    if (days !in listOf(1L, 7L, 30L)) {
-                        throw IllegalStateException("License key has invalid duration.")
-                    }
-                    days
-                } else {
-                    val presetDays = LicenseCatalog.findPresetDuration(normalizedKey)
-                        ?: throw IllegalStateException("Invalid or unknown license key.")
-                    presetDays.toLong()
-                }
+            var redeemedDays: Int? = null
+            var lastTxError: Exception? = null
+            for (attempt in 0..1) {
+                try {
+                    redeemedDays = db.runTransaction { transaction ->
+                        val userSnap = transaction.get(userRef)
+                        if (!userSnap.exists()) {
+                            throw IllegalStateException("User profile not initialized. Please retry.")
+                        }
+                        if (userSnap.getBoolean("blocked") == true) {
+                            throw IllegalStateException("Your account is blocked by admin.")
+                        }
 
-                if (keySnap.exists()) {
-                    transaction.update(
-                        keyRef,
-                        mapOf(
-                            "used" to true,
-                            "redeemedByUid" to uid,
-                            "redeemedByEmail" to email,
-                            "redeemedDeviceId" to deviceFingerprint,
-                            "redeemedAt" to FieldValue.serverTimestamp()
+                        val keySnap = transaction.get(keyRef)
+                        val durationDays: Long = if (keySnap.exists()) {
+                            val alreadyUsed = keySnap.getBoolean("used") == true
+                            if (alreadyUsed) {
+                                throw IllegalStateException("This license key has already been used.")
+                            }
+                            val days = keySnap.getLong("durationDays") ?: 0L
+                            if (days !in listOf(1L, 7L, 30L)) {
+                                throw IllegalStateException("License key has invalid duration.")
+                            }
+                            days
+                        } else {
+                            val presetDays = LicenseCatalog.findPresetDuration(normalizedKey)
+                                ?: throw IllegalStateException("Invalid or unknown license key.")
+                            presetDays.toLong()
+                        }
+
+                        if (keySnap.exists()) {
+                            transaction.update(
+                                keyRef,
+                                mapOf(
+                                    "used" to true,
+                                    "redeemedByUid" to uid,
+                                    "redeemedByEmail" to email,
+                                    "redeemedDeviceId" to deviceFingerprint,
+                                    "redeemedAt" to FieldValue.serverTimestamp()
+                                )
+                            )
+                        } else {
+                            transaction.set(
+                                keyRef,
+                                mapOf(
+                                    "durationDays" to durationDays,
+                                    "used" to true,
+                                    "createdAt" to FieldValue.serverTimestamp(),
+                                    "redeemedByUid" to uid,
+                                    "redeemedByEmail" to email,
+                                    "redeemedDeviceId" to deviceFingerprint,
+                                    "redeemedAt" to FieldValue.serverTimestamp()
+                                )
+                            )
+                        }
+
+                        transaction.update(
+                            userRef,
+                            mapOf(
+                                "activeLicenseKey" to normalizedKey,
+                                "licenseDurationDays" to durationDays,
+                                "licenseActivatedAt" to FieldValue.serverTimestamp(),
+                                "deviceId" to deviceFingerprint,
+                                "lastSeenServerAt" to FieldValue.serverTimestamp(),
+                                "updatedAt" to FieldValue.serverTimestamp(),
+                                "email" to email,
+                                "displayName" to displayName
+                            )
                         )
-                    )
-                } else {
-                    transaction.set(
-                        keyRef,
-                        mapOf(
-                            "durationDays" to durationDays,
-                            "used" to true,
-                            "createdAt" to FieldValue.serverTimestamp(),
-                            "redeemedByUid" to uid,
-                            "redeemedByEmail" to email,
-                            "redeemedDeviceId" to deviceFingerprint,
-                            "redeemedAt" to FieldValue.serverTimestamp()
-                        )
-                    )
-                }
 
-                transaction.update(
-                    userRef,
-                    mapOf(
-                        "activeLicenseKey" to normalizedKey,
-                        "licenseDurationDays" to durationDays,
-                        "licenseActivatedAt" to FieldValue.serverTimestamp(),
-                        "deviceId" to deviceFingerprint,
-                        "lastSeenServerAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                        "email" to email,
-                        "displayName" to displayName
-                    )
+                        durationDays.toInt()
+                    }.awaitTask()
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastTxError = e
+                    if (attempt == 0 && isTransientFirestoreFailure(e)) {
+                        delay(350L)
+                    } else {
+                        throw e
+                    }
+                }
+            }
+
+            val finalDays = redeemedDays ?: throw (lastTxError ?: IllegalStateException("License activation failed."))
+
+            // Best-effort authoritative server snapshot right after transaction commit
+            val syncSnapshot = runCatching {
+                val freshSnap = userRef.get(Source.SERVER).awaitTask()
+                val record = freshSnap.toObject(
+                    UserAccessRecord::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.NONE
                 )
+                val serverNowSeconds = freshSnap.getTimestamp("lastSeenServerAt")?.seconds
+                    ?: freshSnap.getTimestamp("licenseActivatedAt")?.seconds
+                if (record != null && serverNowSeconds != null) {
+                    ServerSyncSnapshot(
+                        record = record,
+                        serverNowSeconds = serverNowSeconds,
+                        anchorElapsedSeconds = SystemClock.elapsedRealtime() / 1000L
+                    )
+                } else {
+                    null
+                }
+            }.getOrNull()
 
-                durationDays.toInt()
-            }.awaitTask()
-
-            Result.success(redeemedDays)
+            Result.success(RedeemLicenseResult(durationDays = finalDays, syncSnapshot = syncSnapshot))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, docPath)
-            Result.failure(e)
+            val root = extractFirestoreRootError(e)
+            val friendly = when {
+                root is FirebaseFirestoreException && (
+                    root.code == FirebaseFirestoreException.Code.UNAVAILABLE ||
+                        root.code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED
+                    ) -> IllegalStateException(
+                    "Network issue while verifying license key. Check your internet connection and try again.",
+                    e
+                )
+                else -> e
+            }
+            Result.failure(friendly)
         }
     }
 

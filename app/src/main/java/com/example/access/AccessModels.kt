@@ -43,6 +43,11 @@ data class ServerSyncSnapshot(
     val anchorElapsedSeconds: Long
 )
 
+data class RedeemLicenseResult(
+    val durationDays: Int,
+    val syncSnapshot: ServerSyncSnapshot?
+)
+
 sealed interface AccessGateState {
     data object Unauthenticated : AccessGateState
     data object Verifying : AccessGateState

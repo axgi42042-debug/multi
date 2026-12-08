@@ -162,7 +162,7 @@ class AccessViewModel(
                         root.message ?: "Access denied by security rules."
                     )
                     stopBackgroundLoops()
-                } else if (forceLockOnFailure || consecutiveSyncFailures >= 2) {
+                } else if (serverNowAnchorSec == null || (forceLockOnFailure && consecutiveSyncFailures >= 2) || consecutiveSyncFailures >= 3) {
                     serverNowAnchorSec = null
                     elapsedAnchorSec = null
                     _gateState.value = AccessGateState.NetworkVerificationRequired(
@@ -294,12 +294,22 @@ class AccessViewModel(
             _activationInProgress.value = true
             _actionMessage.value = null
             val res = repository.redeemLicenseKey(rawKey, deviceFingerprint)
-            res.onSuccess { days ->
-                _actionMessage.value = "Activated ${LicenseCatalog.durationLabel(days)} license!"
-                syncWithServer(forceLockOnFailure = true)
+            res.onSuccess { redeemResult ->
+                _actionMessage.value = "Activated ${LicenseCatalog.durationLabel(redeemResult.durationDays)} license!"
+                val sync = redeemResult.syncSnapshot
+                if (sync != null) {
+                    consecutiveSyncFailures = 0
+                    latestRecord = sync.record
+                    serverNowAnchorSec = sync.serverNowSeconds
+                    elapsedAnchorSec = sync.anchorElapsedSeconds
+                    evaluateGateState()
+                    ensureBackgroundLoopsRunning()
+                } else {
+                    syncWithServer(forceLockOnFailure = false)
+                }
             }.onFailure { err ->
                 val root = extractFirestoreRootError(err)
-                _actionMessage.value = root.message ?: "Failed to redeem license key."
+                _actionMessage.value = err.message ?: root.message ?: "Failed to redeem license key."
             }
             _activationInProgress.value = false
         }

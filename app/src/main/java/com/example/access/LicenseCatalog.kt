@@ -53,7 +53,7 @@ object LicenseCatalog {
 
     private val durationByCode: Map<String, Int> = allPresetKeys.associate { it.code to it.durationDays }
 
-    fun normalizeKey(raw: String): String = raw.trim().uppercase()
+    fun normalizeKey(raw: String): String = raw.trim().replace(Regex("\\s+"), "").uppercase()
 
     fun findPresetDuration(raw: String): Int? = durationByCode[normalizeKey(raw)]
 

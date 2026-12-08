@@ -216,7 +216,7 @@ private fun AuthenticatedAppShell(
     DisposableEffect(lifecycleOwner, accessViewModel) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                accessViewModel.syncWithServer(forceLockOnFailure = true)
+                accessViewModel.syncWithServer(forceLockOnFailure = false)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
