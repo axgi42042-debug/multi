@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.PhonelinkLock
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
@@ -93,12 +94,9 @@ fun UnauthenticatedGateScreen(
     var authError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
-        GoogleAuthHelper.attemptAutoSignIn(
-            context = context,
-            credentialManager = credentialManager,
+        GoogleAuthHelper.checkPendingBrowserSignIn(
             onAuthSuccess = onAuthSuccess,
-            onUnauthenticated = {},
-            scope = scope
+            onAuthError = { msg -> authError = msg }
         )
     }
 
@@ -243,8 +241,9 @@ fun UnauthenticatedGateScreen(
                                     authError = msg
                                 },
                                 scope = scope,
-                                onAuthCancelled = {
+                                onAuthCancelled = { detail ->
                                     isLoading = false
+                                    authError = detail
                                 }
                             )
                         },
@@ -276,6 +275,39 @@ fun UnauthenticatedGateScreen(
                             Spacer(modifier = Modifier.width(10.dp))
                             Text("Sign in with Google", style = MaterialTheme.typography.titleSmall)
                         }
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            isLoading = true
+                            authError = null
+                            GoogleAuthHelper.signInWithGoogleBrowser(
+                                context = context,
+                                onAuthSuccess = {
+                                    isLoading = false
+                                    onAuthSuccess()
+                                },
+                                onAuthError = { msg ->
+                                    isLoading = false
+                                    authError = msg
+                                },
+                                scope = scope
+                            )
+                        },
+                        enabled = !isLoading,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("google_browser_sign_in_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.OpenInBrowser,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Sign in via Google Browser", style = MaterialTheme.typography.labelLarge)
                     }
                 }
             }
