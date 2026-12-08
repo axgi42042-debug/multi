@@ -60,6 +60,9 @@ object XAutoSignupHelper {
                 let pickedDob = null;
                 let emailFilledAt = 0;
                 let emailContinueClickedAt = 0;
+                let emailContinueSawLoading = false;
+                let emailContinueSettledAt = 0;
+                let emailContinueBtnRef = null;
                 let emailContinueRetries = 0;
                 let emailSomethingWrongCount = 0;
                 let emailSomethingWrongAt = 0;
@@ -100,6 +103,9 @@ object XAutoSignupHelper {
                   pickedDob = { year, month, day };
                   emailFilledAt = 0;
                   emailContinueClickedAt = 0;
+                  emailContinueSawLoading = false;
+                  emailContinueSettledAt = 0;
+                  emailContinueBtnRef = null;
                   emailContinueRetries = 0;
                   emailSomethingWrongCount = 0;
                   emailSomethingWrongAt = 0;
@@ -224,6 +230,103 @@ object XAutoSignupHelper {
                     if (bg.includes('0.5)') && el.getAttribute('role') === 'button') return true;
                   } catch (_) {}
                   return false;
+                }
+
+                function hasAnimatedSpinner(root) {
+                  if (!root || !isVisible(root)) return false;
+                  try {
+                    if (root.matches && root.matches('[role="progressbar"], [aria-busy="true"]')) return true;
+                    if (root.querySelector && root.querySelector('[role="progressbar"], [aria-busy="true"]')) return true;
+                    const allNodes = [root, ...(root.querySelectorAll ? root.querySelectorAll('*') : [])];
+                    for (const node of allNodes) {
+                      if (!isVisible(node)) continue;
+                      const tag = (node.tagName || '').toLowerCase();
+                      if (tag === 'animate' || tag === 'animatetransform' || tag === 'animatemotion') return true;
+                      const cs = window.getComputedStyle(node);
+                      const animName = (cs.animationName || '').toLowerCase();
+                      const animDur = parseFloat(cs.animationDuration || '0') || 0;
+                      if (animName && animName !== 'none' && animDur > 0) return true;
+                    }
+                    const svgs = root.tagName && root.tagName.toLowerCase() === 'svg'
+                      ? [root]
+                      : [...(root.querySelectorAll ? root.querySelectorAll('svg') : [])];
+                    for (const svg of svgs) {
+                      if (!isVisible(svg)) continue;
+                      const r = svg.getBoundingClientRect();
+                      const btn = svg.closest && svg.closest('button, [role="button"]');
+                      if (btn && r.width >= 10 && r.width <= 42 && r.height >= 10 && r.height <= 42) {
+                        const btnTxt = getBtnText(btn);
+                        if (!btnTxt || btnTxt.length <= 2) return true;
+                      }
+                    }
+                  } catch (_) {}
+                  return false;
+                }
+
+                function isEmailContinueStillLoading(elapsedAfterCont) {
+                  try {
+                    if (document.readyState && document.readyState !== 'complete') return true;
+                    if ([...document.querySelectorAll('[role="progressbar"], [aria-busy="true"]')].some(isVisible)) {
+                      return true;
+                    }
+                    if (emailContinueBtnRef && emailContinueBtnRef.isConnected && isVisible(emailContinueBtnRef)) {
+                      if (hasAnimatedSpinner(emailContinueBtnRef)) return true;
+                      if (elapsedAfterCont < 15000 && isDisabled(emailContinueBtnRef)) return true;
+                    }
+                    const btns = [...document.querySelectorAll('button, div[role="button"], span[role="button"], input[type="submit"]')];
+                    for (const btn of btns) {
+                      if (!isVisible(btn)) continue;
+                      const txt = getBtnText(btn);
+                      if (/^continue$|^next$/i.test(txt)) {
+                        if (hasAnimatedSpinner(btn)) return true;
+                        if (elapsedAfterCont < 15000 && isDisabled(btn)) return true;
+                      } else if (!txt && hasAnimatedSpinner(btn)) {
+                        const r = btn.getBoundingClientRect();
+                        if (r.width >= 80 && r.height >= 28) return true;
+                      }
+                    }
+                  } catch (_) {}
+                  return false;
+                }
+
+                function checkEmailContinueWaitOrRetry(now, cid, lowText) {
+                  const elapsedAfterCont = now - emailContinueClickedAt;
+                  const continueBusy = isEmailContinueStillLoading(elapsedAfterCont);
+
+                  if (continueBusy) {
+                    emailContinueSawLoading = true;
+                    emailContinueSettledAt = 0;
+                    if (elapsedAfterCont < 25000) {
+                      return;
+                    }
+                  }
+
+                  if (!continueBusy && !emailContinueSawLoading && elapsedAfterCont < 700) {
+                    return;
+                  }
+
+                  if (emailContinueSettledAt === 0) {
+                    emailContinueSettledAt = now;
+                  }
+
+                  const settledElapsed = now - emailContinueSettledAt;
+                  if (settledElapsed < 2000) {
+                    return;
+                  }
+
+                  const hasOnboardSomethingWentWrong =
+                    lowText.includes('something went wrong') &&
+                    (lowText.includes('please try again') || lowText.includes('try again'));
+
+                  if (!humanReported) {
+                    humanReported = true;
+                    const errReason = hasOnboardSomethingWentWrong
+                      ? 'X onboarding error: Something went wrong'
+                      : 'No new page after X email Continue';
+                    if (window.BlastAutoBridge && typeof window.BlastAutoBridge.onXHumanVerificationOrError === 'function') {
+                      window.BlastAutoBridge.onXHumanVerificationOrError(errReason, cid);
+                    }
+                  }
                 }
 
                 function getBtnText(el) {
@@ -1117,45 +1220,18 @@ object XAutoSignupHelper {
                         if (contBtn && (emailInput.value || '').trim() === st.xEmail && now - emailFilledAt > 250) {
                           emailContinueRetries = 1;
                           emailContinueClickedAt = now;
+                          emailContinueSawLoading = false;
+                          emailContinueSettledAt = 0;
+                          emailContinueBtnRef = contBtn;
                           try { sessionStorage.setItem('__blastXEmailContAt_' + cid, String(now)); } catch (_) {}
                           dispatchFullTap(contBtn);
                         }
                         return;
                       }
 
-                      // Continue was already clicked once: wait briefly for a new page instead of clicking Continue again
-                      const elapsedAfterCont = now - emailContinueClickedAt;
-                      const isLoadingSpinner = [...document.querySelectorAll('[role="progressbar"], [aria-busy="true"]')].some(isVisible);
-                      const hasOnboardSomethingWentWrong =
-                        lowText.includes('something went wrong') &&
-                        (lowText.includes('please try again') || lowText.includes('try again'));
-
-                      if (hasOnboardSomethingWentWrong) {
-                        if (elapsedAfterCont < 700) {
-                          return;
-                        }
-                        if (!humanReported) {
-                          humanReported = true;
-                          if (window.BlastAutoBridge && typeof window.BlastAutoBridge.onXHumanVerificationOrError === 'function') {
-                            window.BlastAutoBridge.onXHumanVerificationOrError('X onboarding error: Something went wrong', cid);
-                          }
-                        }
-                        return;
-                      }
-
-                      if (isLoadingSpinner && elapsedAfterCont < 4500) {
-                        return;
-                      }
-                      if (elapsedAfterCont < 3000) {
-                        return;
-                      }
-
-                      if (!humanReported) {
-                        humanReported = true;
-                        if (window.BlastAutoBridge && typeof window.BlastAutoBridge.onXHumanVerificationOrError === 'function') {
-                          window.BlastAutoBridge.onXHumanVerificationOrError('No new page after X email Continue', cid);
-                        }
-                      }
+                      // Continue was already clicked: let Continue button finish loading completely,
+                      // then wait 2s after it becomes steady before retrying in a new browser.
+                      checkEmailContinueWaitOrRetry(now, cid, lowText);
                       return;
                     }
 
@@ -1167,17 +1243,7 @@ object XAutoSignupHelper {
                       signupOtpReqAt === 0 &&
                       signupOtpFilledAt === 0 &&
                       loginVerificationNavAt === 0) {
-                      const elapsedAfterCont = now - emailContinueClickedAt;
-                      const isLoadingSpinner = [...document.querySelectorAll('[role="progressbar"], [aria-busy="true"]')].some(isVisible);
-                      if (elapsedAfterCont < (isLoadingSpinner ? 4500 : 3200)) {
-                        return;
-                      }
-                      if (!humanReported) {
-                        humanReported = true;
-                        if (window.BlastAutoBridge && typeof window.BlastAutoBridge.onXHumanVerificationOrError === 'function') {
-                          window.BlastAutoBridge.onXHumanVerificationOrError('No new page after X email Continue', cid);
-                        }
-                      }
+                      checkEmailContinueWaitOrRetry(now, cid, lowText);
                       return;
                     }
 
