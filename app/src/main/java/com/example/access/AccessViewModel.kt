@@ -24,7 +24,8 @@ class AccessViewModel(
     private val repository: AccessRepository,
     private val currentUserId: String,
     private val deviceFingerprint: String,
-    private val clonerViolation: String?
+    private val clonerViolation: String?,
+    private val bootAnchorStore: BootAnchorStore? = null
 ) : ViewModel() {
 
     private val auth = Firebase.auth
@@ -43,6 +44,8 @@ class AccessViewModel(
     private var serverNowAnchorSec: Long? = null
     private var elapsedAnchorSec: Long? = null
     private var consecutiveSyncFailures: Int = 0
+    private var syncFailureMessage: String? = null
+    private var syncErrorMessage: String? = null
     private var syncJob: Job? = null
     private var heartbeatJob: Job? = null
     private var countdownJob: Job? = null
@@ -103,7 +106,7 @@ class AccessViewModel(
         if (isAdmin) {
             updateGateState(
                 AccessGateState.Unlocked(
-                    email = auth.currentUser?.email.orEmpty(),
+                    email = LicenseCatalog.resolvedEmail(auth.currentUser),
                     isAdmin = true,
                     activeKey = "ADMIN-MASTER",
                     durationDays = 0,
@@ -113,10 +116,12 @@ class AccessViewModel(
             )
         } else {
             val cached = MainProcessAccessState.getCachedAnchor(currentUserId)
+                ?: bootAnchorStore?.restore(currentUserId, deviceFingerprint)
             if (cached != null) {
                 latestRecord = cached.record
                 serverNowAnchorSec = cached.serverNowSeconds
                 elapsedAnchorSec = cached.anchorElapsedSeconds
+                MainProcessAccessState.cacheVerifiedAnchor(currentUserId, cached)
                 evaluateGateState()
                 ensureBackgroundLoopsRunning()
             }
@@ -141,17 +146,16 @@ class AccessViewModel(
                     val rootError = firestoreError ?: error
                     Log.w(TAG, "User stream error", rootError)
                     if (!isAdmin && serverNowAnchorSec == null) {
-                        updateGateState(
-                            AccessGateState.Error(
-                                rootError.message ?: "Failed to verify account access."
-                            )
-                        )
+                        val msg = rootError.message ?: "Failed to verify account access."
+                        syncErrorMessage = msg
+                        updateGateState(AccessGateState.Error(msg))
                     }
                 }
                 .collect { record ->
                     if (record != null) {
                         latestRecord = record
                         MainProcessAccessState.updateCachedRecord(currentUserId, record)
+                        bootAnchorStore?.updateRecord(currentUserId, deviceFingerprint, record)
                         evaluateGateState()
                     }
                 }
@@ -183,15 +187,20 @@ class AccessViewModel(
 
         syncJob = viewModelScope.launch {
             if (forceLockOnFailure && !isAdmin && serverNowAnchorSec == null) {
+                syncFailureMessage = null
+                syncErrorMessage = null
                 updateGateState(AccessGateState.Verifying)
             }
             val result = repository.ensureUserProfileAndSyncServerClock(deviceFingerprint)
             result.onSuccess { sync ->
                 consecutiveSyncFailures = 0
+                syncFailureMessage = null
+                syncErrorMessage = null
                 latestRecord = sync.record
                 serverNowAnchorSec = sync.serverNowSeconds
                 elapsedAnchorSec = sync.anchorElapsedSeconds
                 MainProcessAccessState.cacheVerifiedAnchor(currentUserId, sync)
+                bootAnchorStore?.save(currentUserId, deviceFingerprint, sync)
                 evaluateGateState()
                 ensureBackgroundLoopsRunning()
             }.onFailure { err ->
@@ -203,18 +212,17 @@ class AccessViewModel(
                 val isPermissionDenied = root is FirebaseFirestoreException &&
                     root.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
                 if (isPermissionDenied) {
-                    updateGateState(
-                        AccessGateState.Error(
-                            root.message ?: "Access denied by security rules."
-                        )
-                    )
+                    val msg = root.message ?: "Access denied by security rules."
+                    syncErrorMessage = msg
+                    syncFailureMessage = null
+                    updateGateState(AccessGateState.Error(msg))
                     stopBackgroundLoops()
                 } else if (serverNowAnchorSec == null) {
-                    updateGateState(
-                        AccessGateState.NetworkVerificationRequired(
-                            err.message ?: "Internet connection is required to verify server time and license validity."
-                        )
-                    )
+                    val msg = err.message
+                        ?: "Internet connection is required to verify server time and license validity."
+                    syncFailureMessage = msg
+                    syncErrorMessage = null
+                    updateGateState(AccessGateState.NetworkVerificationRequired(msg))
                     stopBackgroundLoops()
                 }
             }
@@ -237,7 +245,7 @@ class AccessViewModel(
         }
 
         val record = latestRecord ?: return
-        val email = record.email.ifBlank { auth.currentUser?.email.orEmpty() }
+        val email = record.email.ifBlank { LicenseCatalog.resolvedEmail(auth.currentUser) }
 
         if (record.blocked && !isAdmin) {
             updateGateState(
@@ -263,12 +271,6 @@ class AccessViewModel(
             return
         }
 
-        val serverNow = currentServerTimeSeconds()
-        if (serverNow == null) {
-            updateGateState(AccessGateState.Verifying)
-            return
-        }
-
         if (record.deviceId.isNotBlank() && record.deviceId != deviceFingerprint) {
             updateGateState(
                 AccessGateState.DeviceMismatch(
@@ -289,6 +291,22 @@ class AccessViewModel(
                     wasExpired = false
                 )
             )
+            return
+        }
+
+        val serverNow = currentServerTimeSeconds()
+        if (serverNow == null) {
+            when {
+                syncErrorMessage != null -> {
+                    updateGateState(AccessGateState.Error(syncErrorMessage!!))
+                }
+                syncFailureMessage != null -> {
+                    updateGateState(AccessGateState.NetworkVerificationRequired(syncFailureMessage!!))
+                }
+                else -> {
+                    updateGateState(AccessGateState.Verifying)
+                }
+            }
             return
         }
 
@@ -358,10 +376,13 @@ class AccessViewModel(
                 val sync = redeemResult.syncSnapshot
                 if (sync != null) {
                     consecutiveSyncFailures = 0
+                    syncFailureMessage = null
+                    syncErrorMessage = null
                     latestRecord = sync.record
                     serverNowAnchorSec = sync.serverNowSeconds
                     elapsedAnchorSec = sync.anchorElapsedSeconds
                     MainProcessAccessState.cacheVerifiedAnchor(currentUserId, sync)
+                    bootAnchorStore?.save(currentUserId, deviceFingerprint, sync)
                     evaluateGateState()
                     ensureBackgroundLoopsRunning()
                 } else {

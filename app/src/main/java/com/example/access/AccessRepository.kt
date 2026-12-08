@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.security.SecureRandom
 
 class AccessRepository(
@@ -40,7 +41,7 @@ class AccessRepository(
     }
 
     private fun requireEmail(): String {
-        val email = auth.currentUser?.email?.trim().orEmpty()
+        val email = LicenseCatalog.resolvedEmail(auth.currentUser)
         require(email.length >= 3) { "Verified Google email is required." }
         return email
     }
@@ -88,14 +89,21 @@ class AccessRepository(
         return root is FirebaseFirestoreException && (
             root.code == FirebaseFirestoreException.Code.UNAVAILABLE ||
                 root.code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ||
-                root.code == FirebaseFirestoreException.Code.ABORTED
+                root.code == FirebaseFirestoreException.Code.ABORTED ||
+                root.code == FirebaseFirestoreException.Code.UNAUTHENTICATED
             )
     }
 
     suspend fun ensureUserProfileAndSyncServerClock(deviceFingerprint: String): Result<ServerSyncSnapshot> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}"
         return try {
+            val currentUser = auth.currentUser
+                ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
             val uid = requireUserId()
+            // Warm auth token on cold start after process kill so Firestore gRPC attaches fresh credentials immediately
+            withTimeoutOrNull(4_000L) {
+                currentUser.getIdToken(false).awaitTask()
+            }
             val email = requireEmail()
             val displayName = currentDisplayName()
             require(deviceFingerprint.length in 16..128) { "Invalid device fingerprint" }
@@ -108,8 +116,8 @@ class AccessRepository(
 
             for (attempt in 0..1) {
                 try {
-                    try {
-                        withTimeout(SERVER_OP_TIMEOUT_MS) {
+                    val freshServerSnap = withTimeout(SERVER_OP_TIMEOUT_MS) {
+                        try {
                             userRef.update(
                                 mapOf(
                                     "email" to email,
@@ -118,33 +126,29 @@ class AccessRepository(
                                     "updatedAt" to FieldValue.serverTimestamp()
                                 )
                             ).awaitTask()
-                        }
-                    } catch (updateErr: Exception) {
-                        val root = extractFirestoreRootError(updateErr)
-                        if (root is FirebaseFirestoreException &&
-                            root.code == FirebaseFirestoreException.Code.NOT_FOUND
-                        ) {
-                            val createPayload = mapOf(
-                                "userId" to uid,
-                                "email" to email,
-                                "displayName" to displayName,
-                                "blocked" to false,
-                                "deviceId" to deviceFingerprint,
-                                "activeLicenseKey" to "",
-                                "licenseDurationDays" to 0L,
-                                "lastSeenServerAt" to FieldValue.serverTimestamp(),
-                                "createdAt" to FieldValue.serverTimestamp(),
-                                "updatedAt" to FieldValue.serverTimestamp()
-                            )
-                            withTimeout(SERVER_OP_TIMEOUT_MS) {
+                        } catch (updateErr: Exception) {
+                            val root = extractFirestoreRootError(updateErr)
+                            if (root is FirebaseFirestoreException &&
+                                root.code == FirebaseFirestoreException.Code.NOT_FOUND
+                            ) {
+                                val createPayload = mapOf(
+                                    "userId" to uid,
+                                    "email" to email,
+                                    "displayName" to displayName,
+                                    "blocked" to false,
+                                    "deviceId" to deviceFingerprint,
+                                    "activeLicenseKey" to "",
+                                    "licenseDurationDays" to 0L,
+                                    "lastSeenServerAt" to FieldValue.serverTimestamp(),
+                                    "createdAt" to FieldValue.serverTimestamp(),
+                                    "updatedAt" to FieldValue.serverTimestamp()
+                                )
                                 userRef.set(createPayload).awaitTask()
+                            } else {
+                                throw updateErr
                             }
-                        } else {
-                            throw updateErr
                         }
-                    }
 
-                    val freshServerSnap = withTimeout(SERVER_OP_TIMEOUT_MS) {
                         userRef.get(Source.SERVER).awaitTask()
                     }
                     var record = freshServerSnap.toObject(
@@ -179,7 +183,10 @@ class AccessRepository(
                 } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
                     lastAttemptError = IllegalStateException("Server verification timed out. Please retry.", e)
                     if (attempt == 0) {
-                        delay(300L)
+                        withTimeoutOrNull(4_000L) {
+                            currentUser.getIdToken(true).awaitTask()
+                        }
+                        delay(250L)
                     } else {
                         throw lastAttemptError
                     }
@@ -187,8 +194,16 @@ class AccessRepository(
                     throw e
                 } catch (e: Exception) {
                     lastAttemptError = e
-                    if (attempt == 0 && isTransientFirestoreFailure(e)) {
-                        delay(350L)
+                    val root = extractFirestoreRootError(e)
+                    val isAuthIssue = root is FirebaseFirestoreException && (
+                        root.code == FirebaseFirestoreException.Code.UNAUTHENTICATED ||
+                            root.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+                        )
+                    if (attempt == 0 && (isTransientFirestoreFailure(e) || isAuthIssue)) {
+                        withTimeoutOrNull(4_000L) {
+                            currentUser.getIdToken(true).awaitTask()
+                        }
+                        delay(300L)
                     } else {
                         throw e
                     }

@@ -57,10 +57,23 @@ object LicenseCatalog {
 
     fun findPresetDuration(raw: String): Int? = durationByCode[normalizeKey(raw)]
 
+    fun resolvedEmail(user: FirebaseUser?): String {
+        if (user == null) return ""
+        val direct = user.email?.trim().orEmpty()
+        if (direct.length >= 3) return direct
+        return user.providerData
+            .firstOrNull { !it.email.isNullOrBlank() }
+            ?.email
+            ?.trim()
+            .orEmpty()
+    }
+
     fun isAdminUser(user: FirebaseUser?): Boolean {
         if (user == null) return false
-        val email = user.email?.trim()?.lowercase() ?: return false
-        return email == ADMIN_EMAIL && user.isEmailVerified
+        val email = resolvedEmail(user).lowercase()
+        if (email != ADMIN_EMAIL) return false
+        val hasGoogleProvider = user.providerData.any { it.providerId == "google.com" }
+        return user.isEmailVerified || hasGoogleProvider
     }
 
     fun isAdminEmail(email: String?): Boolean {

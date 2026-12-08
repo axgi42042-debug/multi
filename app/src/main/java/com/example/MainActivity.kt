@@ -32,6 +32,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.access.AccessGateState
 import com.example.access.AccessRepository
 import com.example.access.AccessViewModel
+import com.example.access.BootAnchorStore
 import com.example.access.DeviceSecurityHelper
 import com.example.access.GoogleAuthHelper
 import com.example.access.MainProcessAccessState
@@ -164,10 +165,12 @@ private fun AppAccessRoot(
         onDispose { auth.removeAuthStateListener(listener) }
     }
 
+    val context = LocalContext.current
     val user = currentUser
     if (user == null) {
         LaunchedEffect(Unit) {
             MainProcessAccessState.clear()
+            BootAnchorStore(context).clear()
         }
         UnauthenticatedGateScreen(
             onAuthSuccess = { currentUser = Firebase.auth.currentUser }
@@ -210,7 +213,8 @@ private fun AuthenticatedAppShell(
                     repository = repo,
                     currentUserId = currentUserId,
                     deviceFingerprint = deviceFingerprint,
-                    clonerViolation = clonerViolation
+                    clonerViolation = clonerViolation,
+                    bootAnchorStore = BootAnchorStore(app)
                 )
             }
         }
@@ -244,6 +248,8 @@ private fun AuthenticatedAppShell(
 
     val performSignOut: () -> Unit = {
         showAdminControl = false
+        MainProcessAccessState.clear()
+        BootAnchorStore(context).clear()
         GoogleAuthHelper.signOut(credentialManager = credentialManager, scope = scope)
     }
 
