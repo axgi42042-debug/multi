@@ -1,0 +1,390 @@
+package com.example.access
+
+import android.os.SystemClock
+import android.util.Log
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+class AccessViewModel(
+    private val repository: AccessRepository,
+    private val currentUserId: String,
+    private val deviceFingerprint: String,
+    private val clonerViolation: String?
+) : ViewModel() {
+
+    private val auth = Firebase.auth
+    val isAdmin: Boolean = LicenseCatalog.isAdminUser(auth.currentUser)
+
+    private val _gateState = MutableStateFlow<AccessGateState>(AccessGateState.Verifying)
+    val gateState: StateFlow<AccessGateState> = _gateState.asStateFlow()
+
+    private val _activationInProgress = MutableStateFlow(false)
+    val activationInProgress: StateFlow<Boolean> = _activationInProgress.asStateFlow()
+
+    private val _actionMessage = MutableStateFlow<String?>(null)
+    val actionMessage: StateFlow<String?> = _actionMessage.asStateFlow()
+
+    private var latestRecord: UserAccessRecord? = null
+    private var serverNowAnchorSec: Long? = null
+    private var elapsedAnchorSec: Long? = null
+    private var consecutiveSyncFailures: Int = 0
+    private var heartbeatJob: Job? = null
+    private var countdownJob: Job? = null
+
+    val adminUsersState: StateFlow<AdminStreamState<List<UserAccessRecord>>> =
+        if (isAdmin) {
+            repository.observeAllUsers()
+                .map<List<UserAccessRecord>, AdminStreamState<List<UserAccessRecord>>> {
+                    AdminStreamState.Success(it)
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val rootError = firestoreError ?: error
+                    Log.w(TAG, "Admin users stream error", rootError)
+                    emit(AdminStreamState.Error(rootError.message ?: "Failed to load users"))
+                }
+                .stateIn(
+                    scope = viewModelScope,
+                    started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+                    initialValue = AdminStreamState.Loading
+                )
+        } else {
+            MutableStateFlow<AdminStreamState<List<UserAccessRecord>>>(
+                AdminStreamState.Success(emptyList())
+            ).asStateFlow()
+        }
+
+    val adminKeysState: StateFlow<AdminStreamState<List<LicenseKeyRecord>>> =
+        if (isAdmin) {
+            repository.observeAllLicenseKeys()
+                .map<List<LicenseKeyRecord>, AdminStreamState<List<LicenseKeyRecord>>> {
+                    AdminStreamState.Success(it)
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val rootError = firestoreError ?: error
+                    Log.w(TAG, "Admin keys stream error", rootError)
+                    emit(AdminStreamState.Error(rootError.message ?: "Failed to load license keys"))
+                }
+                .stateIn(
+                    scope = viewModelScope,
+                    started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+                    initialValue = AdminStreamState.Loading
+                )
+        } else {
+            MutableStateFlow<AdminStreamState<List<LicenseKeyRecord>>>(
+                AdminStreamState.Success(emptyList())
+            ).asStateFlow()
+        }
+
+    init {
+        startObservingUser()
+        syncWithServer(forceLockOnFailure = true)
+        if (isAdmin) {
+            viewModelScope.launch {
+                repository.seedPresetLicenseKeysIfMissing()
+            }
+        }
+    }
+
+    private fun startObservingUser() {
+        viewModelScope.launch {
+            repository.observeUserAccess(currentUserId)
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val rootError = firestoreError ?: error
+                    Log.w(TAG, "User stream error", rootError)
+                    if (serverNowAnchorSec == null) {
+                        _gateState.value = AccessGateState.Error(
+                            rootError.message ?: "Failed to verify account access."
+                        )
+                    }
+                }
+                .collect { record ->
+                    if (record != null) {
+                        latestRecord = record
+                        evaluateGateState()
+                    }
+                }
+        }
+    }
+
+    fun syncWithServer(forceLockOnFailure: Boolean = true) {
+        if (!isAdmin && clonerViolation != null) {
+            _gateState.value = AccessGateState.ClonerDetected(clonerViolation)
+            stopBackgroundLoops()
+            return
+        }
+
+        viewModelScope.launch {
+            if (forceLockOnFailure && serverNowAnchorSec == null) {
+                _gateState.value = AccessGateState.Verifying
+            }
+            val result = repository.ensureUserProfileAndSyncServerClock(deviceFingerprint)
+            result.onSuccess { sync ->
+                consecutiveSyncFailures = 0
+                latestRecord = sync.record
+                serverNowAnchorSec = sync.serverNowSeconds
+                elapsedAnchorSec = sync.anchorElapsedSeconds
+                evaluateGateState()
+                ensureBackgroundLoopsRunning()
+            }.onFailure { err ->
+                consecutiveSyncFailures++
+                val root = extractFirestoreRootError(err)
+                val isPermissionDenied = root is FirebaseFirestoreException &&
+                    root.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+                if (isPermissionDenied) {
+                    _gateState.value = AccessGateState.Error(
+                        root.message ?: "Access denied by security rules."
+                    )
+                    stopBackgroundLoops()
+                } else if (forceLockOnFailure || consecutiveSyncFailures >= 2) {
+                    serverNowAnchorSec = null
+                    elapsedAnchorSec = null
+                    _gateState.value = AccessGateState.NetworkVerificationRequired(
+                        "Internet connection is required to verify server time and license validity."
+                    )
+                    stopBackgroundLoops()
+                }
+            }
+        }
+    }
+
+    private fun currentServerTimeSeconds(): Long? {
+        val anchorServer = serverNowAnchorSec ?: return null
+        val anchorElapsed = elapsedAnchorSec ?: return null
+        val nowElapsed = SystemClock.elapsedRealtime() / 1000L
+        val delta = (nowElapsed - anchorElapsed).coerceAtLeast(0L)
+        return anchorServer + delta
+    }
+
+    private fun evaluateGateState() {
+        if (!isAdmin && clonerViolation != null) {
+            _gateState.value = AccessGateState.ClonerDetected(clonerViolation)
+            stopBackgroundLoops()
+            return
+        }
+
+        val record = latestRecord ?: return
+        val email = record.email.ifBlank { auth.currentUser?.email.orEmpty() }
+
+        if (record.blocked && !isAdmin) {
+            _gateState.value = AccessGateState.Blocked(
+                email = email,
+                reason = record.blockedReason.ifBlank { "Your access has been blocked by the administrator." }
+            )
+            return
+        }
+
+        if (isAdmin) {
+            _gateState.value = AccessGateState.Unlocked(
+                email = email,
+                isAdmin = true,
+                activeKey = "ADMIN-MASTER",
+                durationDays = 0,
+                remainingSeconds = Long.MAX_VALUE,
+                expiresAtServerSeconds = Long.MAX_VALUE
+            )
+            return
+        }
+
+        val serverNow = currentServerTimeSeconds()
+        if (serverNow == null) {
+            _gateState.value = AccessGateState.Verifying
+            return
+        }
+
+        if (record.deviceId.isNotBlank() && record.deviceId != deviceFingerprint) {
+            _gateState.value = AccessGateState.DeviceMismatch(
+                email = email,
+                boundDeviceHint = record.deviceId.take(10)
+            )
+            return
+        }
+
+        val durationDays = record.licenseDurationDays.toInt()
+        val activatedAt = record.licenseActivatedAt
+        if (durationDays !in listOf(1, 7, 30) || activatedAt == null || record.activeLicenseKey.isBlank()) {
+            _gateState.value = AccessGateState.NeedsLicenseKey(
+                email = email,
+                expiredKey = null,
+                wasExpired = false
+            )
+            return
+        }
+
+        val expiresAtSec = activatedAt.seconds + durationDays.toLong() * SECONDS_PER_DAY
+        val remaining = expiresAtSec - serverNow
+        if (remaining <= 0L) {
+            _gateState.value = AccessGateState.NeedsLicenseKey(
+                email = email,
+                expiredKey = record.activeLicenseKey,
+                wasExpired = true
+            )
+        } else {
+            _gateState.value = AccessGateState.Unlocked(
+                email = email,
+                isAdmin = false,
+                activeKey = record.activeLicenseKey,
+                durationDays = durationDays,
+                remainingSeconds = remaining,
+                expiresAtServerSeconds = expiresAtSec
+            )
+        }
+    }
+
+    private fun ensureBackgroundLoopsRunning() {
+        if (countdownJob?.isActive != true) {
+            countdownJob = viewModelScope.launch {
+                while (isActive) {
+                    delay(1000L)
+                    if (latestRecord != null && serverNowAnchorSec != null) {
+                        evaluateGateState()
+                    }
+                }
+            }
+        }
+        if (heartbeatJob?.isActive != true) {
+            heartbeatJob = viewModelScope.launch {
+                while (isActive) {
+                    delay(SERVER_HEARTBEAT_INTERVAL_MS)
+                    syncWithServer(forceLockOnFailure = false)
+                }
+            }
+        }
+    }
+
+    private fun stopBackgroundLoops() {
+        countdownJob?.cancel()
+        countdownJob = null
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+    }
+
+    fun redeemLicenseKey(rawKey: String) {
+        if (!isAdmin && clonerViolation != null) {
+            _gateState.value = AccessGateState.ClonerDetected(clonerViolation)
+            return
+        }
+        viewModelScope.launch {
+            _activationInProgress.value = true
+            _actionMessage.value = null
+            val res = repository.redeemLicenseKey(rawKey, deviceFingerprint)
+            res.onSuccess { days ->
+                _actionMessage.value = "Activated ${LicenseCatalog.durationLabel(days)} license!"
+                syncWithServer(forceLockOnFailure = true)
+            }.onFailure { err ->
+                val root = extractFirestoreRootError(err)
+                _actionMessage.value = root.message ?: "Failed to redeem license key."
+            }
+            _activationInProgress.value = false
+        }
+    }
+
+    fun clearActionMessage() {
+        _actionMessage.value = null
+    }
+
+    // --- Admin Actions ---
+
+    fun toggleUserBlock(target: UserAccessRecord) {
+        if (!isAdmin) return
+        if (LicenseCatalog.isAdminEmail(target.email)) {
+            _actionMessage.value = "Admin account cannot be blocked."
+            return
+        }
+        viewModelScope.launch {
+            val newBlocked = !target.blocked
+            val res = repository.setUserBlocked(
+                targetUid = target.userId,
+                blocked = newBlocked,
+                reason = if (newBlocked) "Blocked by Admin" else ""
+            )
+            res.onSuccess {
+                _actionMessage.value = if (newBlocked) {
+                    "Blocked ${target.email}"
+                } else {
+                    "Unblocked ${target.email}"
+                }
+            }.onFailure { err ->
+                _actionMessage.value = extractFirestoreRootError(err).message ?: "Action failed"
+            }
+        }
+    }
+
+    fun resetUserDevice(target: UserAccessRecord) {
+        if (!isAdmin) return
+        viewModelScope.launch {
+            val res = repository.resetUserDeviceBinding(target.userId)
+            res.onSuccess {
+                _actionMessage.value = "Device binding reset for ${target.email}"
+            }.onFailure { err ->
+                _actionMessage.value = extractFirestoreRootError(err).message ?: "Reset failed"
+            }
+        }
+    }
+
+    fun seedPresetKeys() {
+        if (!isAdmin) return
+        viewModelScope.launch {
+            val res = repository.seedPresetLicenseKeysIfMissing()
+            res.onSuccess { added ->
+                _actionMessage.value = if (added > 0) {
+                    "Added $added missing preset license keys."
+                } else {
+                    "All 30 preset keys are already synced."
+                }
+            }.onFailure { err ->
+                _actionMessage.value = extractFirestoreRootError(err).message ?: "Failed to seed keys"
+            }
+        }
+    }
+
+    fun generateExtraKey(durationDays: Int) {
+        if (!isAdmin) return
+        viewModelScope.launch {
+            val res = repository.createCustomLicenseKey(durationDays)
+            res.onSuccess { code ->
+                _actionMessage.value = "Created ${LicenseCatalog.durationLabel(durationDays)} key: $code"
+            }.onFailure { err ->
+                _actionMessage.value = extractFirestoreRootError(err).message ?: "Failed to create key"
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        stopBackgroundLoops()
+    }
+
+    private companion object {
+        const val TAG = "AccessVM"
+        const val STOP_TIMEOUT_MILLIS = 5000L
+        const val SECONDS_PER_DAY = 86_400L
+        const val SERVER_HEARTBEAT_INTERVAL_MS = 45_000L
+    }
+}

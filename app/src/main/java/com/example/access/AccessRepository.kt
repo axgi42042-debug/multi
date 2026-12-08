@@ -1,0 +1,422 @@
+package com.example.access
+
+import android.content.Context
+import android.os.SystemClock
+import com.example.R
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.Source
+import com.google.firebase.firestore.snapshots
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import java.security.SecureRandom
+
+class AccessRepository(
+    private val db: FirebaseFirestore,
+    private val auth: FirebaseAuth = Firebase.auth
+) {
+    constructor(context: Context) : this(
+        FirebaseFirestore.getInstance(
+            context.applicationContext.getString(R.string.firestore_database_id)
+        )
+    )
+
+    private val random = SecureRandom()
+
+    private fun requireUserId(): String {
+        return auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
+    }
+
+    private fun requireEmail(): String {
+        val email = auth.currentUser?.email?.trim().orEmpty()
+        require(email.length >= 3) { "Verified Google email is required." }
+        return email
+    }
+
+    private fun currentDisplayName(): String {
+        return auth.currentUser?.displayName?.trim().orEmpty().take(100)
+    }
+
+    fun observeUserAccess(userId: String): Flow<UserAccessRecord?> = flow {
+        if (userId.isBlank()) {
+            emit(null)
+            return@flow
+        }
+        val path = "users/$userId"
+        emitAll(
+            db.collection("users").document(userId)
+                .snapshots()
+                .map { snapshot ->
+                    if (snapshot.exists()) {
+                        snapshot.toObject(
+                            UserAccessRecord::class.java,
+                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                        )
+                    } else {
+                        null
+                    }
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == userId) {
+                        handleFirestoreError(exceptionToLog, OperationType.GET, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    suspend fun ensureUserProfileAndSyncServerClock(deviceFingerprint: String): Result<ServerSyncSnapshot> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}"
+        return try {
+            val uid = requireUserId()
+            val email = requireEmail()
+            val displayName = currentDisplayName()
+            require(deviceFingerprint.length in 16..128) { "Invalid device fingerprint" }
+
+            val userRef = db.collection("users").document(uid)
+            docPath = userRef.path
+
+            val initialSnap = userRef.get(Source.SERVER).awaitTask()
+            if (!initialSnap.exists()) {
+                val createPayload = mapOf(
+                    "userId" to uid,
+                    "email" to email,
+                    "displayName" to displayName,
+                    "blocked" to false,
+                    "deviceId" to deviceFingerprint,
+                    "activeLicenseKey" to "",
+                    "licenseDurationDays" to 0L,
+                    "lastSeenServerAt" to FieldValue.serverTimestamp(),
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                userRef.set(createPayload).awaitTask()
+            } else {
+                val existingDeviceId = initialSnap.getString("deviceId").orEmpty()
+                val isBlocked = initialSnap.getBoolean("blocked") == true
+                if (existingDeviceId.isBlank() && !isBlocked) {
+                    userRef.update(
+                        mapOf(
+                            "deviceId" to deviceFingerprint,
+                            "lastSeenServerAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).awaitTask()
+                } else {
+                    userRef.update(
+                        mapOf(
+                            "email" to email,
+                            "displayName" to displayName,
+                            "lastSeenServerAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).awaitTask()
+                }
+            }
+
+            val freshServerSnap = userRef.get(Source.SERVER).awaitTask()
+            val record = freshServerSnap.toObject(
+                UserAccessRecord::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.NONE
+            ) ?: throw IllegalStateException("Failed to deserialize user access profile.")
+
+            val serverNowSeconds = freshServerSnap.getTimestamp("lastSeenServerAt")?.seconds
+                ?: throw IllegalStateException("Server timestamp unavailable.")
+            val anchorElapsedSeconds = SystemClock.elapsedRealtime() / 1000L
+
+            Result.success(
+                ServerSyncSnapshot(
+                    record = record,
+                    serverNowSeconds = serverNowSeconds,
+                    anchorElapsedSeconds = anchorElapsedSeconds
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun redeemLicenseKey(rawKey: String, deviceFingerprint: String): Result<Int> {
+        val normalizedKey = LicenseCatalog.normalizeKey(rawKey)
+        var docPath = "license_keys/$normalizedKey"
+        return try {
+            val uid = requireUserId()
+            val email = requireEmail()
+            val displayName = currentDisplayName()
+            require(deviceFingerprint.length in 16..128) { "Invalid device fingerprint" }
+            require(normalizedKey.length in 6..64 && normalizedKey.matches(Regex("^[a-zA-Z0-9_\\-]+$"))) {
+                "Enter a valid license key format (e.g. MB1D-XXXX-XXXX)."
+            }
+
+            val userRef = db.collection("users").document(uid)
+            val keyRef = db.collection("license_keys").document(normalizedKey)
+            docPath = keyRef.path
+
+            val redeemedDays = db.runTransaction { transaction ->
+                val userSnap = transaction.get(userRef)
+                if (!userSnap.exists()) {
+                    throw IllegalStateException("User profile not initialized. Please retry.")
+                }
+                if (userSnap.getBoolean("blocked") == true) {
+                    throw IllegalStateException("Your account is blocked by admin.")
+                }
+
+                val keySnap = transaction.get(keyRef)
+                val durationDays: Long = if (keySnap.exists()) {
+                    val alreadyUsed = keySnap.getBoolean("used") == true
+                    if (alreadyUsed) {
+                        throw IllegalStateException("This license key has already been used.")
+                    }
+                    val days = keySnap.getLong("durationDays") ?: 0L
+                    if (days !in listOf(1L, 7L, 30L)) {
+                        throw IllegalStateException("License key has invalid duration.")
+                    }
+                    days
+                } else {
+                    val presetDays = LicenseCatalog.findPresetDuration(normalizedKey)
+                        ?: throw IllegalStateException("Invalid or unknown license key.")
+                    presetDays.toLong()
+                }
+
+                if (keySnap.exists()) {
+                    transaction.update(
+                        keyRef,
+                        mapOf(
+                            "used" to true,
+                            "redeemedByUid" to uid,
+                            "redeemedByEmail" to email,
+                            "redeemedDeviceId" to deviceFingerprint,
+                            "redeemedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                } else {
+                    transaction.set(
+                        keyRef,
+                        mapOf(
+                            "durationDays" to durationDays,
+                            "used" to true,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "redeemedByUid" to uid,
+                            "redeemedByEmail" to email,
+                            "redeemedDeviceId" to deviceFingerprint,
+                            "redeemedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+
+                transaction.update(
+                    userRef,
+                    mapOf(
+                        "activeLicenseKey" to normalizedKey,
+                        "licenseDurationDays" to durationDays,
+                        "licenseActivatedAt" to FieldValue.serverTimestamp(),
+                        "deviceId" to deviceFingerprint,
+                        "lastSeenServerAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                        "email" to email,
+                        "displayName" to displayName
+                    )
+                )
+
+                durationDays.toInt()
+            }.awaitTask()
+
+            Result.success(redeemedDays)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    // --- Admin Control Methods (mda800039@gmail.com only) ---
+
+    fun observeAllUsers(): Flow<List<UserAccessRecord>> = flow {
+        val uid = requireUserId()
+        check(LicenseCatalog.isAdminUser(auth.currentUser)) { "Admin privileges required." }
+        emitAll(
+            db.collection("users")
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObjects(
+                        UserAccessRecord::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    ).sortedByDescending { it.updatedAt?.seconds ?: 0L }
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, "users")
+                    }
+                    throw error
+                }
+        )
+    }
+
+    fun observeAllLicenseKeys(): Flow<List<LicenseKeyRecord>> = flow {
+        val uid = requireUserId()
+        check(LicenseCatalog.isAdminUser(auth.currentUser)) { "Admin privileges required." }
+        emitAll(
+            db.collection("license_keys")
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObjects(
+                        LicenseKeyRecord::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    ).sortedWith(compareBy<LicenseKeyRecord> { it.used }.thenBy { it.durationDays }.thenBy { it.id })
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, "license_keys")
+                    }
+                    throw error
+                }
+        )
+    }
+
+    suspend fun setUserBlocked(targetUid: String, blocked: Boolean, reason: String = ""): Result<Unit> {
+        val path = "users/$targetUid"
+        return try {
+            requireUserId()
+            check(LicenseCatalog.isAdminUser(auth.currentUser)) { "Admin privileges required." }
+            require(targetUid.isNotBlank()) { "Target user ID required." }
+            val cleanReason = reason.trim().take(200)
+            val updates = mutableMapOf<String, Any>(
+                "blocked" to blocked,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            if (blocked) {
+                updates["blockedReason"] = cleanReason.ifBlank { "Blocked by admin" }
+            } else {
+                updates["blockedReason"] = ""
+            }
+            db.collection("users").document(targetUid).update(updates).awaitTask()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun resetUserDeviceBinding(targetUid: String): Result<Unit> {
+        val path = "users/$targetUid"
+        return try {
+            requireUserId()
+            check(LicenseCatalog.isAdminUser(auth.currentUser)) { "Admin privileges required." }
+            require(targetUid.isNotBlank()) { "Target user ID required." }
+            db.collection("users").document(targetUid).update(
+                mapOf(
+                    "deviceId" to "",
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).awaitTask()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun seedPresetLicenseKeysIfMissing(): Result<Int> {
+        return try {
+            requireUserId()
+            check(LicenseCatalog.isAdminUser(auth.currentUser)) { "Admin privileges required." }
+
+            val existingSnap = db.collection("license_keys").get(Source.SERVER).awaitTask()
+            val existingIds = existingSnap.documents.map { it.id }.toSet()
+            val missing = LicenseCatalog.allPresetKeys.filter { it.code !in existingIds }
+            if (missing.isEmpty()) {
+                return Result.success(0)
+            }
+
+            val batch = db.batch()
+            missing.forEach { preset ->
+                val ref = db.collection("license_keys").document(preset.code)
+                batch.set(
+                    ref,
+                    mapOf(
+                        "durationDays" to preset.durationDays.toLong(),
+                        "used" to false,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }
+            batch.commit().awaitTask()
+            Result.success(missing.size)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, "license_keys")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun createCustomLicenseKey(durationDays: Int): Result<String> {
+        return try {
+            requireUserId()
+            check(LicenseCatalog.isAdminUser(auth.currentUser)) { "Admin privileges required." }
+            require(durationDays in listOf(1, 7, 30)) { "Duration must be 1, 7, or 30 days." }
+
+            val prefix = when (durationDays) {
+                1 -> "MB1D"
+                7 -> "MB7D"
+                else -> "MB1M"
+            }
+            val code = "$prefix-${randomBlock(4)}-${randomBlock(4)}"
+            db.collection("license_keys").document(code).set(
+                mapOf(
+                    "durationDays" to durationDays.toLong(),
+                    "used" to false,
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+            ).awaitTask()
+            Result.success(code)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, "license_keys")
+            Result.failure(e)
+        }
+    }
+
+    private fun randomBlock(len: Int): String {
+        val chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        val sb = StringBuilder(len)
+        repeat(len) {
+            sb.append(chars[random.nextInt(chars.length)])
+        }
+        return sb.toString()
+    }
+}
