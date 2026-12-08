@@ -10,28 +10,54 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.FirebaseFirestoreSettings
+import com.google.firebase.firestore.MemoryCacheSettings
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import java.net.HttpURLConnection
+import java.net.URL
 import java.security.SecureRandom
+
+object FirestoreProvider {
+    @Volatile
+    private var configured = false
+
+    fun get(context: Context): FirebaseFirestore {
+        val appCtx = context.applicationContext
+        val dbId = appCtx.getString(R.string.firestore_database_id)
+        val db = FirebaseFirestore.getInstance(dbId)
+        if (!configured) {
+            synchronized(this) {
+                if (!configured) {
+                    runCatching {
+                        db.firestoreSettings = FirebaseFirestoreSettings.Builder()
+                            .setLocalCacheSettings(MemoryCacheSettings.newBuilder().build())
+                            .build()
+                    }
+                    configured = true
+                }
+            }
+        }
+        return db
+    }
+}
 
 class AccessRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth
 ) {
-    constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
-    )
+    constructor(context: Context) : this(FirestoreProvider.get(context))
 
     private val random = SecureRandom()
 
@@ -149,6 +175,7 @@ class AccessRepository(
                             }
                         }
 
+                        runCatching { db.waitForPendingWrites().awaitTask() }
                         userRef.get(Source.SERVER).awaitTask()
                     }
                     var record = freshServerSnap.toObject(
@@ -171,6 +198,15 @@ class AccessRepository(
 
                     val serverNowSeconds = freshServerSnap.getTimestamp("lastSeenServerAt")?.seconds
                         ?: freshServerSnap.getTimestamp("updatedAt")?.seconds
+                        ?: freshServerSnap.getTimestamp(
+                            "lastSeenServerAt",
+                            DocumentSnapshot.ServerTimestampBehavior.PREVIOUS
+                        )?.seconds
+                        ?: freshServerSnap.getTimestamp(
+                            "updatedAt",
+                            DocumentSnapshot.ServerTimestampBehavior.PREVIOUS
+                        )?.seconds
+                        ?: fetchGoogleServerTimeSeconds()
                         ?: throw IllegalStateException("Server timestamp unavailable.")
                     val anchorElapsedSeconds = SystemClock.elapsedRealtime() / 1000L
 
@@ -236,7 +272,12 @@ class AccessRepository(
             docPath = keyRef.path
 
             // Ensure user profile exists on server before running atomic redemption transaction
-            val preCheckSnap = userRef.get(Source.SERVER).awaitTask()
+            withTimeoutOrNull(4_000L) {
+                auth.currentUser?.getIdToken(false)?.awaitTask()
+            }
+            val preCheckSnap = withTimeout(SERVER_OP_TIMEOUT_MS) {
+                userRef.get(Source.SERVER).awaitTask()
+            }
             if (!preCheckSnap.exists()) {
                 ensureUserProfileAndSyncServerClock(deviceFingerprint).getOrThrow()
             }
@@ -330,13 +371,20 @@ class AccessRepository(
 
             // Best-effort authoritative server snapshot right after transaction commit
             val syncSnapshot = runCatching {
-                val freshSnap = userRef.get(Source.SERVER).awaitTask()
+                val freshSnap = withTimeout(SERVER_OP_TIMEOUT_MS) {
+                    userRef.get(Source.SERVER).awaitTask()
+                }
                 val record = freshSnap.toObject(
                     UserAccessRecord::class.java,
                     DocumentSnapshot.ServerTimestampBehavior.NONE
                 )
                 val serverNowSeconds = freshSnap.getTimestamp("lastSeenServerAt")?.seconds
                     ?: freshSnap.getTimestamp("licenseActivatedAt")?.seconds
+                    ?: freshSnap.getTimestamp(
+                        "lastSeenServerAt",
+                        DocumentSnapshot.ServerTimestampBehavior.PREVIOUS
+                    )?.seconds
+                    ?: fetchGoogleServerTimeSeconds()
                 if (record != null && serverNowSeconds != null) {
                     ServerSyncSnapshot(
                         record = record,
@@ -538,6 +586,32 @@ class AccessRepository(
             sb.append(chars[random.nextInt(chars.length)])
         }
         return sb.toString()
+    }
+
+    private suspend fun fetchGoogleServerTimeSeconds(): Long? = withContext(Dispatchers.IO) {
+        val endpoints = listOf(
+            "https://clients3.google.com/generate_204",
+            "https://www.google.com/generate_204"
+        )
+        for (url in endpoints) {
+            val ts = runCatching {
+                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "HEAD"
+                    connectTimeout = 4_000
+                    readTimeout = 4_000
+                    useCaches = false
+                }
+                try {
+                    conn.connect()
+                    val dateMs = conn.date
+                    if (dateMs > 1_700_000_000_000L) dateMs / 1000L else null
+                } finally {
+                    conn.disconnect()
+                }
+            }.getOrNull()
+            if (ts != null) return@withContext ts
+        }
+        null
     }
 
     private companion object {

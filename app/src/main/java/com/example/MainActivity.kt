@@ -34,6 +34,7 @@ import com.example.access.AccessRepository
 import com.example.access.AccessViewModel
 import com.example.access.BootAnchorStore
 import com.example.access.DeviceSecurityHelper
+import com.example.access.FirestoreProvider
 import com.example.access.GoogleAuthHelper
 import com.example.access.MainProcessAccessState
 import com.example.ui.components.AdminControlDialog
@@ -46,7 +47,6 @@ import com.example.viewmodel.PinnedLinksViewModel
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestore
 
 class MainActivity : ComponentActivity() {
 
@@ -204,8 +204,7 @@ private fun AuthenticatedAppShell(
                 val app = checkNotNull(this[APPLICATION_KEY]) {
                     "APPLICATION_KEY missing from CreationExtras"
                 }
-                val dbId = app.getString(R.string.firestore_database_id)
-                val db = FirebaseFirestore.getInstance(dbId)
+                val db = FirestoreProvider.get(app)
                 val repo = AccessRepository(db)
                 val deviceFingerprint = DeviceSecurityHelper.computeDeviceFingerprint(app)
                 val clonerViolation = DeviceSecurityHelper.detectClonerViolation(app)
