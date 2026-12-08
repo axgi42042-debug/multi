@@ -43,6 +43,7 @@ class AccessViewModel(
     private var serverNowAnchorSec: Long? = null
     private var elapsedAnchorSec: Long? = null
     private var consecutiveSyncFailures: Int = 0
+    private var syncJob: Job? = null
     private var heartbeatJob: Job? = null
     private var countdownJob: Job? = null
 
@@ -99,8 +100,29 @@ class AccessViewModel(
         }
 
     init {
+        if (isAdmin) {
+            updateGateState(
+                AccessGateState.Unlocked(
+                    email = auth.currentUser?.email.orEmpty(),
+                    isAdmin = true,
+                    activeKey = "ADMIN-MASTER",
+                    durationDays = 0,
+                    remainingSeconds = Long.MAX_VALUE,
+                    expiresAtServerSeconds = Long.MAX_VALUE
+                )
+            )
+        } else {
+            val cached = MainProcessAccessState.getCachedAnchor(currentUserId)
+            if (cached != null) {
+                latestRecord = cached.record
+                serverNowAnchorSec = cached.serverNowSeconds
+                elapsedAnchorSec = cached.anchorElapsedSeconds
+                evaluateGateState()
+                ensureBackgroundLoopsRunning()
+            }
+        }
         startObservingUser()
-        syncWithServer(forceLockOnFailure = true)
+        syncWithServer(forceLockOnFailure = !isAdmin && serverNowAnchorSec == null)
         if (isAdmin) {
             viewModelScope.launch {
                 repository.seedPresetLicenseKeysIfMissing()
@@ -118,7 +140,7 @@ class AccessViewModel(
                     if (firestoreError == null && error is CancellationException) throw error
                     val rootError = firestoreError ?: error
                     Log.w(TAG, "User stream error", rootError)
-                    if (serverNowAnchorSec == null) {
+                    if (!isAdmin && serverNowAnchorSec == null) {
                         updateGateState(
                             AccessGateState.Error(
                                 rootError.message ?: "Failed to verify account access."
@@ -129,6 +151,7 @@ class AccessViewModel(
                 .collect { record ->
                     if (record != null) {
                         latestRecord = record
+                        MainProcessAccessState.updateCachedRecord(currentUserId, record)
                         evaluateGateState()
                     }
                 }
@@ -140,7 +163,7 @@ class AccessViewModel(
         if (newState is AccessGateState.Unlocked) {
             MainProcessAccessState.markUnlocked(newState)
         } else {
-            MainProcessAccessState.clear()
+            MainProcessAccessState.clearAccessOnly()
         }
     }
 
@@ -151,8 +174,15 @@ class AccessViewModel(
             return
         }
 
-        viewModelScope.launch {
-            if (forceLockOnFailure && serverNowAnchorSec == null) {
+        if (syncJob?.isActive == true) {
+            if (!forceLockOnFailure || serverNowAnchorSec != null) {
+                return
+            }
+            syncJob?.cancel()
+        }
+
+        syncJob = viewModelScope.launch {
+            if (forceLockOnFailure && !isAdmin && serverNowAnchorSec == null) {
                 updateGateState(AccessGateState.Verifying)
             }
             val result = repository.ensureUserProfileAndSyncServerClock(deviceFingerprint)
@@ -161,10 +191,14 @@ class AccessViewModel(
                 latestRecord = sync.record
                 serverNowAnchorSec = sync.serverNowSeconds
                 elapsedAnchorSec = sync.anchorElapsedSeconds
+                MainProcessAccessState.cacheVerifiedAnchor(currentUserId, sync)
                 evaluateGateState()
                 ensureBackgroundLoopsRunning()
             }.onFailure { err ->
                 consecutiveSyncFailures++
+                if (isAdmin) {
+                    return@onFailure
+                }
                 val root = extractFirestoreRootError(err)
                 val isPermissionDenied = root is FirebaseFirestoreException &&
                     root.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
@@ -175,12 +209,10 @@ class AccessViewModel(
                         )
                     )
                     stopBackgroundLoops()
-                } else if (serverNowAnchorSec == null || (forceLockOnFailure && consecutiveSyncFailures >= 2) || consecutiveSyncFailures >= 3) {
-                    serverNowAnchorSec = null
-                    elapsedAnchorSec = null
+                } else if (serverNowAnchorSec == null) {
                     updateGateState(
                         AccessGateState.NetworkVerificationRequired(
-                            "Internet connection is required to verify server time and license validity."
+                            err.message ?: "Internet connection is required to verify server time and license validity."
                         )
                     )
                     stopBackgroundLoops()
@@ -329,6 +361,7 @@ class AccessViewModel(
                     latestRecord = sync.record
                     serverNowAnchorSec = sync.serverNowSeconds
                     elapsedAnchorSec = sync.anchorElapsedSeconds
+                    MainProcessAccessState.cacheVerifiedAnchor(currentUserId, sync)
                     evaluateGateState()
                     ensureBackgroundLoopsRunning()
                 } else {
@@ -415,8 +448,9 @@ class AccessViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        syncJob?.cancel()
         stopBackgroundLoops()
-        MainProcessAccessState.clear()
+        MainProcessAccessState.clearAccessOnly()
     }
 
     private companion object {

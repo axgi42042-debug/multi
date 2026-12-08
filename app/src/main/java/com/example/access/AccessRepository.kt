@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withTimeout
 import java.security.SecureRandom
 
 class AccessRepository(
@@ -82,6 +83,7 @@ class AccessRepository(
     }
 
     private fun isTransientFirestoreFailure(error: Throwable): Boolean {
+        if (error is kotlinx.coroutines.TimeoutCancellationException) return true
         val root = extractFirestoreRootError(error)
         return root is FirebaseFirestoreException && (
             root.code == FirebaseFirestoreException.Code.UNAVAILABLE ||
@@ -106,33 +108,8 @@ class AccessRepository(
 
             for (attempt in 0..1) {
                 try {
-                    val initialSnap = userRef.get(Source.SERVER).awaitTask()
-                    if (!initialSnap.exists()) {
-                        val createPayload = mapOf(
-                            "userId" to uid,
-                            "email" to email,
-                            "displayName" to displayName,
-                            "blocked" to false,
-                            "deviceId" to deviceFingerprint,
-                            "activeLicenseKey" to "",
-                            "licenseDurationDays" to 0L,
-                            "lastSeenServerAt" to FieldValue.serverTimestamp(),
-                            "createdAt" to FieldValue.serverTimestamp(),
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                        userRef.set(createPayload).awaitTask()
-                    } else {
-                        val existingDeviceId = initialSnap.getString("deviceId").orEmpty()
-                        val isBlocked = initialSnap.getBoolean("blocked") == true
-                        if (existingDeviceId.isBlank() && !isBlocked) {
-                            userRef.update(
-                                mapOf(
-                                    "deviceId" to deviceFingerprint,
-                                    "lastSeenServerAt" to FieldValue.serverTimestamp(),
-                                    "updatedAt" to FieldValue.serverTimestamp()
-                                )
-                            ).awaitTask()
-                        } else {
+                    try {
+                        withTimeout(SERVER_OP_TIMEOUT_MS) {
                             userRef.update(
                                 mapOf(
                                     "email" to email,
@@ -142,15 +119,54 @@ class AccessRepository(
                                 )
                             ).awaitTask()
                         }
+                    } catch (updateErr: Exception) {
+                        val root = extractFirestoreRootError(updateErr)
+                        if (root is FirebaseFirestoreException &&
+                            root.code == FirebaseFirestoreException.Code.NOT_FOUND
+                        ) {
+                            val createPayload = mapOf(
+                                "userId" to uid,
+                                "email" to email,
+                                "displayName" to displayName,
+                                "blocked" to false,
+                                "deviceId" to deviceFingerprint,
+                                "activeLicenseKey" to "",
+                                "licenseDurationDays" to 0L,
+                                "lastSeenServerAt" to FieldValue.serverTimestamp(),
+                                "createdAt" to FieldValue.serverTimestamp(),
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                            withTimeout(SERVER_OP_TIMEOUT_MS) {
+                                userRef.set(createPayload).awaitTask()
+                            }
+                        } else {
+                            throw updateErr
+                        }
                     }
 
-                    val freshServerSnap = userRef.get(Source.SERVER).awaitTask()
-                    val record = freshServerSnap.toObject(
+                    val freshServerSnap = withTimeout(SERVER_OP_TIMEOUT_MS) {
+                        userRef.get(Source.SERVER).awaitTask()
+                    }
+                    var record = freshServerSnap.toObject(
                         UserAccessRecord::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.NONE
                     ) ?: throw IllegalStateException("Failed to deserialize user access profile.")
 
+                    if (record.deviceId.isBlank() && !record.blocked) {
+                        withTimeout(SERVER_OP_TIMEOUT_MS) {
+                            userRef.update(
+                                mapOf(
+                                    "deviceId" to deviceFingerprint,
+                                    "lastSeenServerAt" to FieldValue.serverTimestamp(),
+                                    "updatedAt" to FieldValue.serverTimestamp()
+                                )
+                            ).awaitTask()
+                        }
+                        record = record.copy(deviceId = deviceFingerprint)
+                    }
+
                     val serverNowSeconds = freshServerSnap.getTimestamp("lastSeenServerAt")?.seconds
+                        ?: freshServerSnap.getTimestamp("updatedAt")?.seconds
                         ?: throw IllegalStateException("Server timestamp unavailable.")
                     val anchorElapsedSeconds = SystemClock.elapsedRealtime() / 1000L
 
@@ -160,6 +176,13 @@ class AccessRepository(
                         anchorElapsedSeconds = anchorElapsedSeconds
                     )
                     break
+                } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                    lastAttemptError = IllegalStateException("Server verification timed out. Please retry.", e)
+                    if (attempt == 0) {
+                        delay(300L)
+                    } else {
+                        throw lastAttemptError
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -500,5 +523,9 @@ class AccessRepository(
             sb.append(chars[random.nextInt(chars.length)])
         }
         return sb.toString()
+    }
+
+    private companion object {
+        const val SERVER_OP_TIMEOUT_MS = 8_000L
     }
 }

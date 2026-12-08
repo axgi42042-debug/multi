@@ -238,7 +238,7 @@ private fun AuthenticatedAppShell(
         if (current is AccessGateState.Unlocked) {
             MainProcessAccessState.markUnlocked(current)
         } else {
-            MainProcessAccessState.clear()
+            MainProcessAccessState.clearAccessOnly()
         }
     }
 

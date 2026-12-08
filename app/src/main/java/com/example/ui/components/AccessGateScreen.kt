@@ -349,6 +349,11 @@ fun AuthenticatedLockGateScreen(
             ) {
                 when (gateState) {
                     AccessGateState.Verifying -> {
+                        var showSlowActions by remember { mutableStateOf(false) }
+                        LaunchedEffect(Unit) {
+                            kotlinx.coroutines.delay(5_000L)
+                            showSlowActions = true
+                        }
                         Box(
                             modifier = Modifier
                                 .size(64.dp)
@@ -373,6 +378,39 @@ fun AuthenticatedLockGateScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center
                         )
+                        AnimatedVisibility(visible = showSlowActions) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Button(
+                                    onClick = onRetrySync,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = BlastEmerald,
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("verifying_retry_button")
+                                ) {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Retry")
+                                }
+                                OutlinedButton(
+                                    onClick = onSignOut,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("verifying_sign_out_button")
+                                ) {
+                                    Text("Sign Out")
+                                }
+                            }
+                        }
                     }
 
                     is AccessGateState.NeedsLicenseKey -> {
