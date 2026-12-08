@@ -81,6 +81,9 @@ class AccessRepository(
             emit(null)
             return@flow
         }
+        withTimeoutOrNull(4_000L) {
+            auth.currentUser?.getIdToken(false)?.awaitTask()
+        }
         val path = "users/$userId"
         emitAll(
             db.collection("users").document(userId)
@@ -143,35 +146,52 @@ class AccessRepository(
             for (attempt in 0..1) {
                 try {
                     val freshServerSnap = withTimeout(SERVER_OP_TIMEOUT_MS) {
-                        try {
-                            userRef.update(
-                                mapOf(
-                                    "email" to email,
-                                    "displayName" to displayName,
-                                    "lastSeenServerAt" to FieldValue.serverTimestamp(),
-                                    "updatedAt" to FieldValue.serverTimestamp()
-                                )
-                            ).awaitTask()
-                        } catch (updateErr: Exception) {
-                            val root = extractFirestoreRootError(updateErr)
-                            if (root is FirebaseFirestoreException &&
-                                root.code == FirebaseFirestoreException.Code.NOT_FOUND
-                            ) {
-                                val createPayload = mapOf(
-                                    "userId" to uid,
-                                    "email" to email,
-                                    "displayName" to displayName,
-                                    "blocked" to false,
-                                    "deviceId" to deviceFingerprint,
-                                    "activeLicenseKey" to "",
-                                    "licenseDurationDays" to 0L,
-                                    "lastSeenServerAt" to FieldValue.serverTimestamp(),
-                                    "createdAt" to FieldValue.serverTimestamp(),
-                                    "updatedAt" to FieldValue.serverTimestamp()
-                                )
-                                userRef.set(createPayload).awaitTask()
-                            } else {
-                                throw updateErr
+                        val existingSnap = userRef.get(Source.SERVER).awaitTask()
+                        if (!existingSnap.exists()) {
+                            val createPayload = mapOf(
+                                "userId" to uid,
+                                "email" to email,
+                                "displayName" to displayName,
+                                "blocked" to false,
+                                "deviceId" to deviceFingerprint,
+                                "activeLicenseKey" to "",
+                                "licenseDurationDays" to 0L,
+                                "lastSeenServerAt" to FieldValue.serverTimestamp(),
+                                "createdAt" to FieldValue.serverTimestamp(),
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                            userRef.set(createPayload).awaitTask()
+                        } else {
+                            try {
+                                userRef.update(
+                                    mapOf(
+                                        "email" to email,
+                                        "displayName" to displayName,
+                                        "lastSeenServerAt" to FieldValue.serverTimestamp(),
+                                        "updatedAt" to FieldValue.serverTimestamp()
+                                    )
+                                ).awaitTask()
+                            } catch (updateErr: Exception) {
+                                val root = extractFirestoreRootError(updateErr)
+                                if (root is FirebaseFirestoreException &&
+                                    root.code == FirebaseFirestoreException.Code.NOT_FOUND
+                                ) {
+                                    val createPayload = mapOf(
+                                        "userId" to uid,
+                                        "email" to email,
+                                        "displayName" to displayName,
+                                        "blocked" to false,
+                                        "deviceId" to deviceFingerprint,
+                                        "activeLicenseKey" to "",
+                                        "licenseDurationDays" to 0L,
+                                        "lastSeenServerAt" to FieldValue.serverTimestamp(),
+                                        "createdAt" to FieldValue.serverTimestamp(),
+                                        "updatedAt" to FieldValue.serverTimestamp()
+                                    )
+                                    userRef.set(createPayload).awaitTask()
+                                } else {
+                                    throw updateErr
+                                }
                             }
                         }
 
