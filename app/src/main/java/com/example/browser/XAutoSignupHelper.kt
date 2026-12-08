@@ -63,40 +63,38 @@ object XAutoSignupHelper {
                 let emailContinueSawLoading = false;
                 let emailContinueSettledAt = 0;
                 let emailContinueBtnRef = null;
-                let emailContinueRetries = 0;
-                let emailSomethingWrongCount = 0;
-                let emailSomethingWrongAt = 0;
                 let signupOtpReqAt = 0;
                 let signupOtpFilledAt = 0;
                 let dobSubmittedAt = 0;
+                let lastDobFieldChangedAt = 0;
                 let accountFilledAt = 0;
                 let privacyClickedAt = 0;
-                let loginVerificationNavAt = 0;
-                let authAppClickedAt = 0;
-                let pwdConfirmClickedAt = 0;
-                let sendCodeClickedAt = 0;
-                let getStartedClickedAt = 0;
-                let backToLinkClickedAt = 0;
-                let twoFaOtpReqAt = 0;
-                let twoFaOtpFilledAt = 0;
-                let twoFaConfirmClickedAt = 0;
-                let twoFaLastErrorText = '';
-                let qrCaptureAttemptAt = 0;
-                let qrNextClickedAt = 0;
-                let cantScanClickedAt = 0;
-                let totpSubmittedAt = 0;
-                let doneClickedAt = 0;
+                let postPrivacyNewPageAt = 0;
+                let cloudflareTurnstileSeenAt = 0;
                 let accountCreatedReported = false;
                 let completedReported = false;
                 let humanReported = false;
                 let lastCreateAccClickAt = 0;
-                let svgQrCache = {};
+                let lastRetryClickAt = 0;
+
+                let currentScreenTag = '';
+                let screenEnteredAt = 0;
+                let screenDwellMs = 0;
+                let humanActionBusyUntil = 0;
+                let typingActive = false;
+                let typingGeneration = 0;
+                let lastTypingFinishedAt = 0;
+                let scheduledTimer = null;
+
+                function randInt(min, max) {
+                  return Math.floor(min + Math.random() * (max - min + 1));
+                }
 
                 function resetCycleState(newCid) {
                   activeCycleId = newCid;
                   pickedFullName = BD_NAMES[Math.floor(Math.random() * BD_NAMES.length)];
                   const now = new Date();
-                  const age = 21 + Math.floor(Math.random() * 17); // strictly > 20 years (21..37)
+                  const age = 21 + Math.floor(Math.random() * 17);
                   const year = now.getFullYear() - age;
                   const month = 1 + Math.floor(Math.random() * 12);
                   const day = 1 + Math.floor(Math.random() * 28);
@@ -106,36 +104,51 @@ object XAutoSignupHelper {
                   emailContinueSawLoading = false;
                   emailContinueSettledAt = 0;
                   emailContinueBtnRef = null;
-                  emailContinueRetries = 0;
-                  emailSomethingWrongCount = 0;
-                  emailSomethingWrongAt = 0;
                   signupOtpReqAt = 0;
                   signupOtpFilledAt = 0;
                   dobSubmittedAt = 0;
+                  lastDobFieldChangedAt = 0;
                   accountFilledAt = 0;
                   privacyClickedAt = 0;
-                  loginVerificationNavAt = 0;
-                  authAppClickedAt = 0;
-                  pwdConfirmClickedAt = 0;
-                  sendCodeClickedAt = 0;
-                  getStartedClickedAt = 0;
-                  backToLinkClickedAt = 0;
-                  twoFaOtpReqAt = 0;
-                  twoFaOtpFilledAt = 0;
-                  twoFaConfirmClickedAt = 0;
-                  twoFaLastErrorText = '';
-                  qrCaptureAttemptAt = 0;
-                  qrNextClickedAt = 0;
-                  cantScanClickedAt = 0;
-                  totpSubmittedAt = 0;
-                  doneClickedAt = 0;
+                  postPrivacyNewPageAt = 0;
+                  cloudflareTurnstileSeenAt = 0;
                   accountCreatedReported = false;
                   completedReported = false;
                   humanReported = false;
                   lastCreateAccClickAt = 0;
-                  svgQrCache = {};
+                  lastRetryClickAt = 0;
+                  currentScreenTag = '';
+                  screenEnteredAt = 0;
+                  screenDwellMs = 0;
+                  humanActionBusyUntil = 0;
+                  typingActive = false;
+                  typingGeneration++;
+                  lastTypingFinishedAt = 0;
                   window.__blastXBrowserDone = false;
                   try { sessionStorage.removeItem('__blastXBrowserDone'); } catch (_) {}
+                }
+
+                function ensureScreenDwell(tag, minMs = 680, maxMs = 1220) {
+                  const now = Date.now();
+                  if (currentScreenTag !== tag) {
+                    currentScreenTag = tag;
+                    screenEnteredAt = now;
+                    screenDwellMs = randInt(minMs, maxMs);
+                    return false;
+                  }
+                  return (now - screenEnteredAt) >= screenDwellMs;
+                }
+
+                function scheduleStep(delayMs) {
+                  if (!window.__blastXAutoEnabled) return;
+                  if (scheduledTimer !== null) return;
+                  const wait = Math.max(120, delayMs || randInt(540, 780));
+                  scheduledTimer = setTimeout(() => {
+                    scheduledTimer = null;
+                    if (window.__blastXAutoEnabled && typeof window.__blastXRunAutoStep === 'function') {
+                      window.__blastXRunAutoStep();
+                    }
+                  }, wait);
                 }
 
                 function reportXAccountCreatedOnce(cid) {
@@ -230,6 +243,12 @@ object XAutoSignupHelper {
                     if (bg.includes('0.5)') && el.getAttribute('role') === 'button') return true;
                   } catch (_) {}
                   return false;
+                }
+
+                function getBtnText(el) {
+                  return (el ? (el.innerText || el.textContent || el.getAttribute('aria-label') || '') : '')
+                    .replace(/\s+/g, ' ')
+                    .trim();
                 }
 
                 function hasAnimatedSpinner(root) {
@@ -329,13 +348,7 @@ object XAutoSignupHelper {
                   }
                 }
 
-                function getBtnText(el) {
-                  return (el ? (el.innerText || el.textContent || el.getAttribute('aria-label') || '') : '')
-                    .replace(/\s+/g, ' ')
-                    .trim();
-                }
-
-                function setReactValue(el, val) {
+                function setReactRawValue(el, val) {
                   if (!el) return false;
                   try {
                     const tag = (el.tagName || '').toUpperCase();
@@ -346,7 +359,6 @@ object XAutoSignupHelper {
                     if (el._valueTracker) {
                       el._valueTracker.setValue(val === '' ? '__blast_prev__' : '');
                     }
-                    try { el.focus(); } catch (_) {}
                     if (desc && desc.set) {
                       desc.set.call(el, val);
                     } else {
@@ -358,37 +370,169 @@ object XAutoSignupHelper {
                       el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
                     }
                     el.dispatchEvent(new Event('change', { bubbles: true, cancelable: true }));
-                    try {
-                      el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, cancelable: true, key: '0' }));
-                    } catch (_) {}
-                    if (tag === 'SELECT') {
-                      el.dispatchEvent(new Event('blur', { bubbles: true }));
-                    }
                     return true;
                   } catch (_) {
                     return false;
                   }
                 }
 
-                function dispatchFullTap(el) {
+                function appendCharHuman(el, currentStr, ch) {
                   if (!el || !el.isConnected) return false;
                   try {
-                    el.scrollIntoView({ block: 'center', behavior: 'instant' });
+                    if (document.activeElement !== el) el.focus();
                   } catch (_) {}
                   try {
-                    const r = el.getBoundingClientRect();
-                    const cx = Math.round(r.left + r.width / 2);
-                    const cy = Math.round(r.top + r.height / 2);
-                    const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy };
-                    try { el.dispatchEvent(new PointerEvent('pointerdown', Object.assign({ pointerId: 1, pointerType: 'touch', isPrimary: true }, opts))); } catch (_) {}
-                    try { el.dispatchEvent(new MouseEvent('mousedown', opts)); } catch (_) {}
-                    try { el.dispatchEvent(new PointerEvent('pointerup', Object.assign({ pointerId: 1, pointerType: 'touch', isPrimary: true }, opts))); } catch (_) {}
-                    try { el.dispatchEvent(new MouseEvent('mouseup', opts)); } catch (_) {}
-                    el.click();
-                    return true;
+                    el.dispatchEvent(new KeyboardEvent('keydown', { key: ch, bubbles: true, cancelable: true }));
+                  } catch (_) {}
+                  try {
+                    el.dispatchEvent(new KeyboardEvent('keypress', { key: ch, bubbles: true, cancelable: true }));
+                  } catch (_) {}
+                  const nextStr = currentStr + ch;
+                  try {
+                    const tag = (el.tagName || '').toUpperCase();
+                    const proto = tag === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                    const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                    if (el._valueTracker) {
+                      el._valueTracker.setValue(currentStr);
+                    }
+                    if (desc && desc.set) {
+                      desc.set.call(el, nextStr);
+                    } else {
+                      el.value = nextStr;
+                    }
+                    try {
+                      el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: ch }));
+                    } catch (_) {
+                      el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+                    }
                   } catch (_) {
-                    try { el.click(); return true; } catch (__) { return false; }
+                    return false;
                   }
+                  try {
+                    el.dispatchEvent(new KeyboardEvent('keyup', { key: ch, bubbles: true, cancelable: true }));
+                  } catch (_) {}
+                  return true;
+                }
+
+                function humanTapElement(el, onTapped, allowScroll = true) {
+                  if (!el || !el.isConnected || !isVisible(el)) return false;
+                  try {
+                    if (window.BlastAutoBridge &&
+                      typeof window.BlastAutoBridge.isNativeTouchBusy === 'function' &&
+                      window.BlastAutoBridge.isNativeTouchBusy()) {
+                      return false;
+                    }
+                  } catch (_) {}
+                  const r = el.getBoundingClientRect();
+                  const vw = window.innerWidth || document.documentElement.clientWidth || 390;
+                  const vh = window.innerHeight || document.documentElement.clientHeight || 844;
+                  if (r.width < 4 || r.height < 4) return false;
+
+                  if (allowScroll && (r.top < 28 || r.bottom > vh - 28 || r.left < 4 || r.right > vw - 4)) {
+                    const scrollDown = r.bottom > vh - 28;
+                    const startY = scrollDown ? vh * (0.64 + Math.random() * 0.08) : vh * (0.28 + Math.random() * 0.08);
+                    const endY = scrollDown ? vh * (0.30 + Math.random() * 0.08) : vh * (0.64 + Math.random() * 0.08);
+                    if (window.BlastAutoBridge && typeof window.BlastAutoBridge.performNativeHumanSwipeScroll === 'function') {
+                      if (window.BlastAutoBridge.performNativeHumanSwipeScroll(startY, endY, vw)) {
+                        humanActionBusyUntil = Date.now() + randInt(540, 760);
+                        scheduleStep(randInt(560, 780));
+                        return false;
+                      }
+                    }
+                    try {
+                      el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+                      humanActionBusyUntil = Date.now() + randInt(460, 640);
+                      scheduleStep(randInt(480, 680));
+                    } catch (_) {}
+                    return false;
+                  }
+
+                  const rx = 0.34 + (Math.random() + Math.random()) * 0.16;
+                  const ry = 0.36 + (Math.random() + Math.random()) * 0.14;
+                  let cx = r.left + r.width * rx;
+                  let cy = r.top + r.height * ry;
+                  try {
+                    const hit = document.elementFromPoint(cx, cy);
+                    if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
+                      cx = r.left + r.width * 0.5;
+                      cy = r.top + r.height * 0.5;
+                    }
+                  } catch (_) {}
+
+                  if (window.BlastAutoBridge && typeof window.BlastAutoBridge.performNativeTouchTap === 'function') {
+                    const dispatched = window.BlastAutoBridge.performNativeTouchTap(cx, cy, vw);
+                    if (!dispatched) {
+                      return false;
+                    }
+                    humanActionBusyUntil = Date.now() + randInt(230, 350);
+                    if (typeof onTapped === 'function') {
+                      setTimeout(() => {
+                        try { onTapped(); } catch (_) {}
+                      }, randInt(135, 205));
+                    }
+                    return true;
+                  }
+                  return false;
+                }
+
+                function startHumanTapAndType(el, targetValue, cid, afterDoneDelayMin = 380, afterDoneDelayMax = 660, onDone) {
+                  if (!el || !el.isConnected || typingActive) return false;
+                  const gen = ++typingGeneration;
+                  typingActive = true;
+                  const str = String(targetValue || '');
+
+                  const beginTyping = () => {
+                    if (gen !== typingGeneration || !window.__blastXAutoEnabled || activeCycleId !== cid || !el.isConnected) {
+                      typingActive = false;
+                      return;
+                    }
+                    try { el.focus(); } catch (_) {}
+                    const existing = (el.value || '');
+                    if (existing && !str.startsWith(existing)) {
+                      setReactRawValue(el, '');
+                    }
+                    let idx = ((el.value || '') && str.startsWith(el.value || '')) ? (el.value || '').length : 0;
+
+                    function typeNextChar() {
+                      if (gen !== typingGeneration || !window.__blastXAutoEnabled || activeCycleId !== cid || !el.isConnected) {
+                        typingActive = false;
+                        return;
+                      }
+                      if (idx >= str.length) {
+                        try {
+                          el.dispatchEvent(new Event('change', { bubbles: true, cancelable: true }));
+                        } catch (_) {}
+                        typingActive = false;
+                        lastTypingFinishedAt = Date.now();
+                        humanActionBusyUntil = Date.now() + randInt(260, 440);
+                        if (typeof onDone === 'function') {
+                          try { onDone(); } catch (_) {}
+                        }
+                        scheduleStep(randInt(afterDoneDelayMin, afterDoneDelayMax));
+                        return;
+                      }
+                      const ch = str.charAt(idx);
+                      const curVal = str.slice(0, idx);
+                      appendCharHuman(el, curVal, ch);
+                      idx++;
+                      let nextDelay = randInt(42, 108);
+                      if (ch === '@' || ch === '.' || /[A-Z0-9!#$%^&*]/.test(ch) && Math.random() < 0.25) {
+                        nextDelay += randInt(45, 115);
+                      }
+                      setTimeout(typeNextChar, nextDelay);
+                    }
+
+                    setTimeout(typeNextChar, randInt(170, 320));
+                  };
+
+                  const tapped = humanTapElement(el, () => {
+                    beginTyping();
+                  }, true);
+                  if (!tapped) {
+                    typingActive = false;
+                    return false;
+                  }
+                  return true;
                 }
 
                 function findClickableByRegex(regex, excludeRegex) {
@@ -456,205 +600,44 @@ object XAutoSignupHelper {
                   return visibleInputs().find(inp => matcherFn(describeInputContext(inp), inp)) || null;
                 }
 
-                function selectDropdownOption(selectEl, matchFn) {
-                  if (!selectEl) return false;
+                function findTargetSelectOption(selectEl, matchFn) {
+                  if (!selectEl) return null;
                   const opts = [...selectEl.options];
-                  const target = opts.find((opt, idx) => !opt.disabled && idx > 0 && matchFn(opt)) ||
-                    opts.find(opt => !opt.disabled && opt.value && matchFn(opt));
-                  if (!target) return false;
-                  if (selectEl.value === target.value) return true;
-                  return setReactValue(selectEl, target.value);
+                  return opts.find((opt, idx) => !opt.disabled && idx > 0 && matchFn(opt)) ||
+                    opts.find(opt => !opt.disabled && opt.value && matchFn(opt)) ||
+                    null;
                 }
 
-                function tryQueueSvgRasterize(svgEl, cacheKey) {
+                function applyHumanSelectValue(selectEl, targetValue) {
+                  if (!selectEl) return false;
+                  try { selectEl.focus(); } catch (_) {}
                   try {
-                    if (svgQrCache[cacheKey]) return svgQrCache[cacheKey];
-                    const r = svgEl.getBoundingClientRect();
-                    const w = Math.max(260, Math.round(r.width * 2));
-                    const h = Math.max(260, Math.round(r.height * 2));
-                    const clone = svgEl.cloneNode(true);
-                    if (!clone.getAttribute('xmlns')) clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-                    clone.setAttribute('width', String(w));
-                    clone.setAttribute('height', String(h));
-                    const xml = new XMLSerializer().serializeToString(clone);
-                    const svgUrl = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml);
-                    const img = new Image();
-                    img.onload = function() {
-                      try {
-                        const tmp = document.createElement('canvas');
-                        tmp.width = w + 32;
-                        tmp.height = h + 32;
-                        const ctx = tmp.getContext('2d');
-                        ctx.fillStyle = '#FFFFFF';
-                        ctx.fillRect(0, 0, tmp.width, tmp.height);
-                        ctx.drawImage(img, 16, 16, w, h);
-                        const png = tmp.toDataURL('image/png');
-                        if (png && png.startsWith('data:image/png')) {
-                          svgQrCache[cacheKey] = png;
-                          if (window.__blastXAutoEnabled && typeof window.__blastXRunAutoStep === 'function') {
-                            setTimeout(() => { window.__blastXRunAutoStep(); }, 60);
-                          }
-                        }
-                      } catch (_) {}
-                    };
-                    img.src = svgUrl;
+                    selectEl.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window }));
                   } catch (_) {}
-                  return '';
-                }
-
-                function extractQrPayloadsFromDom() {
-                  const payloads = [];
-                  const iw = window.innerWidth || document.documentElement.clientWidth || 390;
+                  const ok = setReactRawValue(selectEl, targetValue);
                   try {
-                    const canvases = [...document.querySelectorAll('canvas')].filter(isVisible);
-                    for (const c of canvases) {
-                      const r = c.getBoundingClientRect();
-                      if (r.width >= 60 && r.height >= 60 && Math.abs(r.width - r.height) <= Math.max(40, r.width * 0.25)) {
-                        try {
-                          const tmp = document.createElement('canvas');
-                          tmp.width = (c.width || Math.round(r.width)) + 24;
-                          tmp.height = (c.height || Math.round(r.height)) + 24;
-                          const ctx = tmp.getContext('2d');
-                          ctx.fillStyle = '#FFFFFF';
-                          ctx.fillRect(0, 0, tmp.width, tmp.height);
-                          ctx.drawImage(c, 12, 12);
-                          const url = tmp.toDataURL('image/png');
-                          if (url && url.startsWith('data:image/png')) payloads.push(url);
-                        } catch (_) {
-                          try {
-                            const direct = c.toDataURL('image/png');
-                            if (direct && direct.startsWith('data:image/png')) payloads.push(direct);
-                          } catch (__) {}
-                        }
-                        payloads.push('VIEW_RECT:' + [r.left, r.top, r.width, r.height, iw].join(','));
-                      }
-                    }
-
-                    const imgs = [...document.querySelectorAll('img')].filter(isVisible);
-                    for (const img of imgs) {
-                      const r = img.getBoundingClientRect();
-                      if (r.width >= 60 && r.height >= 60 && Math.abs(r.width - r.height) <= Math.max(40, r.width * 0.25)) {
-                        const src = img.getAttribute('src') || '';
-                        const isRasterDataUrl = /^data:image\/(png|jpeg|jpg|webp|gif|bmp)/i.test(src);
-                        try {
-                          const tmp = document.createElement('canvas');
-                          tmp.width = (img.naturalWidth || Math.round(r.width * (window.devicePixelRatio || 1))) + 24;
-                          tmp.height = (img.naturalHeight || Math.round(r.height * (window.devicePixelRatio || 1))) + 24;
-                          const ctx = tmp.getContext('2d');
-                          ctx.fillStyle = '#FFFFFF';
-                          ctx.fillRect(0, 0, tmp.width, tmp.height);
-                          ctx.drawImage(img, 12, 12, tmp.width - 24, tmp.height - 24);
-                          const dataUrl = tmp.toDataURL('image/png');
-                          if (dataUrl && dataUrl.startsWith('data:image/png')) payloads.push(dataUrl);
-                        } catch (_) {}
-                        if (isRasterDataUrl) {
-                          payloads.push(src);
-                        }
-                        payloads.push('VIEW_RECT:' + [r.left, r.top, r.width, r.height, iw].join(','));
-                      }
-                    }
-
-                    const svgs = [...document.querySelectorAll('svg')].filter(isVisible).map(svg => {
-                      const r = svg.getBoundingClientRect();
-                      const primitives = svg.querySelectorAll('rect, path, polygon, circle, use').length;
-                      const pathLen = [...svg.querySelectorAll('path')].reduce((acc, p) => acc + ((p.getAttribute('d') || '').length), 0);
-                      return { svg, r, score: primitives * 10 + pathLen };
-                    }).filter(item =>
-                      item.r.width >= 75 && item.r.height >= 75 &&
-                      Math.abs(item.r.width - item.r.height) <= Math.max(35, item.r.width * 0.2)
-                    ).sort((a, b) => b.score - a.score);
-
-                    for (let idx = 0; idx < svgs.length; idx++) {
-                      const { svg, r, score } = svgs[idx];
-                      const cacheKey = 'svg_' + idx + '_' + Math.round(r.width) + '_' + score;
-                      const cachedPng = tryQueueSvgRasterize(svg, cacheKey);
-                      if (cachedPng) payloads.push(cachedPng);
-                      payloads.push('VIEW_RECT:' + [r.left, r.top, r.width, r.height, iw].join(','));
-                    }
+                    selectEl.dispatchEvent(new Event('blur', { bubbles: true }));
                   } catch (_) {}
-                  return payloads;
-                }
-
-                function tryCaptureDirect2faKey(bodyText, cid, lowText) {
-                  if (!window.BlastAutoBridge || typeof window.BlastAutoBridge.saveManualX2faKeyAndGenerateTotp !== 'function') {
-                    return false;
-                  }
-                  const otpAuthSelectors = [
-                    'a[href^="otpauth://"]',
-                    '[data-clipboard-text*="otpauth://"]',
-                    'input[value*="otpauth://"]',
-                    'textarea'
-                  ];
-                  for (const sel of otpAuthSelectors) {
-                    const els = document.querySelectorAll(sel);
-                    for (const el of els) {
-                      const raw = el.getAttribute('href') || el.getAttribute('data-clipboard-text') || el.value || el.innerText || '';
-                      if (raw.toLowerCase().includes('otpauth://') && window.BlastAutoBridge.saveManualX2faKeyAndGenerateTotp(raw, cid)) {
-                        return true;
-                      }
-                    }
-                  }
-
-                  const explicitKeyNodes = [...document.querySelectorAll('code, pre, input, textarea, [data-clipboard-text]')];
-                  for (const el of explicitKeyNodes) {
-                    if (!isVisible(el) && el.tagName !== 'INPUT') continue;
-                    const txt = (el.getAttribute('data-clipboard-text') || el.value || el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-                    if (!txt || txt.length < 16 || txt.length > 96) continue;
-                    const groupedExact = txt.match(/^([A-Za-z2-7]{4}(?:[\s-]+[A-Za-z2-7]{4}){3,7})$/);
-                    if (groupedExact) {
-                      const cand = groupedExact[1];
-                      if ((/[2-7]/.test(cand) || cand === cand.toUpperCase()) &&
-                        window.BlastAutoBridge.saveManualX2faKeyAndGenerateTotp(cand, cid)) {
-                        return true;
-                      }
-                    }
-                    const singleExact = txt.match(/^([A-Za-z2-7]{16,32})$/);
-                    if (singleExact && window.BlastAutoBridge.saveManualX2faKeyAndGenerateTotp(singleExact[1], cid)) {
-                      return true;
-                    }
-                  }
-
-                  const genericKeyNodes = [...document.querySelectorAll('strong, b, [data-testid], span, div, p')];
-                  for (const el of genericKeyNodes) {
-                    if (!isVisible(el)) continue;
-                    if (el.children && el.children.length > 1) continue;
-                    const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-                    if (!txt || txt.length < 16 || txt.length > 96) continue;
-                    const groupedStrict = txt.match(/^([A-Z2-7]{4}(?:[\s-]+[A-Z2-7]{4}){3,7})$/);
-                    if (groupedStrict && window.BlastAutoBridge.saveManualX2faKeyAndGenerateTotp(groupedStrict[1], cid)) {
-                      return true;
-                    }
-                    const singleStrict = txt.match(/^([A-Z2-7]{16,32})$/);
-                    if (singleStrict && window.BlastAutoBridge.saveManualX2faKeyAndGenerateTotp(singleStrict[1], cid)) {
-                      return true;
-                    }
-                  }
-
-                  const isExplicitManualScreen = cantScanClickedAt > 0 ||
-                    lowText.includes('enter this key') ||
-                    lowText.includes('secret key') ||
-                    lowText.includes('enter this code');
-                  if (isExplicitManualScreen) {
-                    const lines = String(bodyText || '').split(/\r?\n/);
-                    for (const rawLine of lines) {
-                      const line = rawLine.replace(/\s+/g, ' ').trim();
-                      if (!line || line.length < 16 || line.length > 96) continue;
-                      const groupedLine = line.match(/^([A-Z2-7]{4}(?:[\s-]+[A-Z2-7]{4}){3,7})$/);
-                      if (groupedLine && window.BlastAutoBridge.saveManualX2faKeyAndGenerateTotp(groupedLine[1], cid)) {
-                        return true;
-                      }
-                      const singleLine = line.match(/^([A-Z2-7]{16,32})$/);
-                      if (singleLine && window.BlastAutoBridge.saveManualX2faKeyAndGenerateTotp(singleLine[1], cid)) {
-                        return true;
-                      }
-                    }
-                  }
-                  return false;
+                  return ok;
                 }
 
                 let stepRunning = false;
                 window.__blastXRunAutoStep = function() {
-                  if (!window.__blastXAutoEnabled || stepRunning) return;
+                  if (!window.__blastXAutoEnabled || stepRunning || typingActive) return;
+                  const nowPre = Date.now();
+                  if (nowPre < humanActionBusyUntil) {
+                    scheduleStep(humanActionBusyUntil - nowPre + 60);
+                    return;
+                  }
+                  try {
+                    if (window.BlastAutoBridge &&
+                      typeof window.BlastAutoBridge.isNativeTouchBusy === 'function' &&
+                      window.BlastAutoBridge.isNativeTouchBusy()) {
+                      scheduleStep(180);
+                      return;
+                    }
+                  } catch (_) {}
+
                   stepRunning = true;
                   try {
                     const st = readState();
@@ -679,38 +662,36 @@ object XAutoSignupHelper {
                     const lowText = bodyText.toLowerCase();
 
                     if (lowText.includes('something went wrong') && lowText.includes('try reloading')) {
-                      const retryBtn = findClickableByRegex(/^retry$|^reload$/i);
-                      if (retryBtn) dispatchFullTap(retryBtn);
+                      if (ensureScreenDwell('RELOAD_ERROR', 700, 1200)) {
+                        const retryBtn = findClickableByRegex(/^retry$|^reload$/i);
+                        if (retryBtn && now - lastRetryClickAt > 2500) {
+                          lastRetryClickAt = now;
+                          humanTapElement(retryBtn);
+                        }
+                      }
                       return;
                     }
 
-                    const isLoginVerificationUrl = href.includes('login_verification');
-                    const is2faEnrollment = href.includes('two-fa') ||
-                      href.includes('two_fa') ||
-                      href.includes('two-factor') ||
-                      href.includes('enrollment') ||
-                      lowText.includes("verify it's you") ||
-                      lowText.includes('verify it’s you') ||
-                      lowText.includes('protect your account') ||
-                      lowText.includes('just two steps') ||
-                      lowText.includes('enter the confirmation code') ||
-                      lowText.includes('authentication app generates') ||
-                      lowText.includes('link your app') ||
-                      lowText.includes('link an authentication app') ||
-                      lowText.includes('scan the qr') ||
-                      lowText.includes('two-factor authentication');
-
-                    // Human verification / Arkose captcha / Confirm you're a human check -> full reset from beginning
+                    // Human verification / Arkose captcha / Confirm you're a human / stuck Cloudflare Turnstile
                     const vh = window.innerHeight || document.documentElement.clientHeight || 900;
-                    const hasVisibleCaptchaIframe = [...document.querySelectorAll('iframe')].some(f => {
-                      if (!isVisible(f)) return false;
+                    let hasNonCfCaptchaIframe = false;
+                    let hasCfChallengeIframe = false;
+                    [...document.querySelectorAll('iframe')].forEach(f => {
+                      if (!isVisible(f)) return;
                       const src = (f.getAttribute('src') || f.getAttribute('title') || '').toLowerCase();
+                      const r = f.getBoundingClientRect();
+                      if (src.includes('challenges.cloudflare')) {
+                        if (r.width >= 80 && r.height >= 40 && r.bottom > 0 && r.top < vh) {
+                          hasCfChallengeIframe = true;
+                        }
+                        return;
+                      }
                       const isCaptchaVendor = src.includes('arkoselabs') || src.includes('funcaptcha') ||
                         src.includes('captcha') || src.includes('recaptcha') || src.includes('hcaptcha') ||
-                        src.includes('challenges.cloudflare') || src.includes('challenge');
-                      if (!isCaptchaVendor) return false;
-                      const r = f.getBoundingClientRect();
-                      return r.width >= 80 && r.height >= 80 && r.bottom > 0 && r.top < vh;
+                        src.includes('challenge');
+                      if (isCaptchaVendor && r.width >= 80 && r.height >= 80 && r.bottom > 0 && r.top < vh) {
+                        hasNonCfCaptchaIframe = true;
+                      }
                     });
                     const explicitHumanPrompt =
                       /(?:continue|confirm|verify|prove)[\s,]+you(?:'|’|\s+a)?re\s+(?:a\s+)?human/i.test(lowText) ||
@@ -738,9 +719,29 @@ object XAutoSignupHelper {
                       lowText.includes('are you a robot') ||
                       lowText.includes('pass this challenge') ||
                       lowText.includes('authenticate your account') ||
-                      (lowText.includes('start puzzle') && lowText.includes('verify')) ||
-                      (href.includes('/account/access') && (lowText.includes('human') || lowText.includes('authenticate') || hasVisibleCaptchaIframe));
-                    const isHumanVerificationScreen = explicitHumanPrompt || (!isLoginVerificationUrl && !is2faEnrollment && hasVisibleCaptchaIframe);
+                      (lowText.includes('start puzzle') && lowText.includes('verify'));
+
+                    const isAccessChallengeUrl = href.includes('/account/access');
+                    const isTurnstileScreen = isAccessChallengeUrl ||
+                      lowText.includes('performing security verification') ||
+                      lowText.includes('verify you are not a bot') ||
+                      hasCfChallengeIframe;
+                    if (isTurnstileScreen && !explicitHumanPrompt && !hasNonCfCaptchaIframe) {
+                      if (cloudflareTurnstileSeenAt === 0) {
+                        cloudflareTurnstileSeenAt = now;
+                      }
+                      const stuckExplicit = lowText.includes('stuck?') || lowText.includes('troubleshoot');
+                      const cfTimeout = stuckExplicit ? 9000 : 18000;
+                      if (now - cloudflareTurnstileSeenAt < cfTimeout) {
+                        return;
+                      }
+                    } else {
+                      cloudflareTurnstileSeenAt = 0;
+                    }
+
+                    const isHumanVerificationScreen = explicitHumanPrompt ||
+                      hasNonCfCaptchaIframe ||
+                      (isTurnstileScreen && cloudflareTurnstileSeenAt > 0 && (now - cloudflareTurnstileSeenAt >= (lowText.includes('stuck?') ? 9000 : 18000)));
                     if (isHumanVerificationScreen) {
                       if (!humanReported) {
                         humanReported = true;
@@ -751,309 +752,13 @@ object XAutoSignupHelper {
                       return;
                     }
 
-                    // 1. Two-Factor Enrollment Flow & Settings
-                    if (isLoginVerificationUrl || is2faEnrollment) {
-                      reportXAccountCreatedOnce(cid);
-
-                      // 1a. Final "Done" screen ("You're all set")
-                      if (st.x2faKey && (lowText.includes("all set") || lowText.includes("you're all set") || lowText.includes("you’re all set") || lowText.includes("backup code") || lowText.includes("two-factor authentication is now on"))) {
-                        const doneBtn = findClickableByRegex(/^done$|^got it$|^finish$/i);
-                        if (doneBtn && now - doneClickedAt > 1800) {
-                          doneClickedAt = now;
-                          dispatchFullTap(doneBtn);
-                          if (!completedReported) {
-                            completedReported = true;
-                            window.__blastXBrowserDone = true;
-                            try { sessionStorage.setItem('__blastXBrowserDoneCycle', String(cid)); } catch (_) {}
-                            setTimeout(() => {
-                              try {
-                                if (window.BlastAutoBridge && typeof window.BlastAutoBridge.onX2faDoneAndCaptureCookies === 'function') {
-                                  window.BlastAutoBridge.onX2faDoneAndCaptureCookies(cid);
-                                }
-                              } catch (_) {}
-                            }, 900);
-                          }
-                          return;
-                        }
-                      }
-
-                      // 1b. Password confirmation prompt if X asks for password before/during 2FA setup
-                      const pwdConfirmInput = findInputMatching((ctx, inp) => inp.type === 'password');
-                      if (pwdConfirmInput && st.xPassword) {
-                        if ((pwdConfirmInput.value || '') !== st.xPassword) {
-                          setReactValue(pwdConfirmInput, st.xPassword);
-                        }
-                        const pwdBtn = findClickableByRegex(/^confirm$|^next$|^verify$|^submit$|^log\s*in$/i);
-                        if (pwdBtn && (pwdConfirmInput.value || '') === st.xPassword && now - pwdConfirmClickedAt > 1800) {
-                          pwdConfirmClickedAt = now;
-                          dispatchFullTap(pwdBtn);
-                        }
-                        return;
-                      }
-
-                      // 1c. "Protect your account in just two steps" -> click "Get started"
-                      const getStartedBtn = findClickableByRegex(/^get\s*started$/i);
-                      const isProtectAccountScreen = !!getStartedBtn ||
-                        lowText.includes('protect your account') ||
-                        lowText.includes('just two steps');
-                      if (isProtectAccountScreen) {
-                        if (getStartedBtn && now - getStartedClickedAt > 1800) {
-                          getStartedClickedAt = now;
-                          dispatchFullTap(getStartedBtn);
-                        }
-                        return;
-                      }
-
-                      // 1d. "Enter the confirmation code" screen
-                      const isEnterConfirmationCodeScreen =
-                        lowText.includes('enter the confirmation code') ||
-                        lowText.includes('authentication app generates') ||
-                        (lowText.includes('confirmation code') && lowText.includes('authentication app'));
-                      if (isEnterConfirmationCodeScreen) {
-                        if (!st.x2faKey) {
-                          // Never enter anything without 2FA key; go back to QR / key screen first
-                          const linkBackBtn = findClickableByRegex(/link\s*the\s*app/i) ||
-                            findClickableByRegex(/^back$/i) ||
-                            document.querySelector('[aria-label="Back"], [data-testid="app-bar-back"]');
-                          if (linkBackBtn && now - backToLinkClickedAt > 2000) {
-                            backToLinkClickedAt = now;
-                            dispatchFullTap(linkBackBtn);
-                          }
-                          return;
-                        }
-                        const totpInput = findInputMatching((ctx, inp) =>
-                          inp.type === 'text' || inp.type === 'tel' || inp.type === 'number' || ctx.includes('code')
-                        );
-                        if (totpInput) {
-                          const curVal = (totpInput.value || '').trim();
-                          if ((!/^[0-9]{6}$/.test(curVal) || now - totpSubmittedAt > 30000) && now - totpSubmittedAt > 2500) {
-                            const freshTotp = (window.BlastAutoBridge && typeof window.BlastAutoBridge.getFreshXTotpCode === 'function')
-                              ? window.BlastAutoBridge.getFreshXTotpCode()
-                              : '';
-                            if (/^[0-9]{6}$/.test(freshTotp)) {
-                              totpSubmittedAt = now;
-                              setReactValue(totpInput, freshTotp);
-                              setTimeout(() => {
-                                const confirmBtn = findClickableByRegex(/^confirm$|^next$|^verify$|^continue$/i);
-                                if (confirmBtn) dispatchFullTap(confirmBtn);
-                              }, 450);
-                            }
-                            return;
-                          }
-                          const confirmBtn = findClickableByRegex(/^confirm$|^next$|^verify$|^continue$/i);
-                          if (confirmBtn && /^[0-9]{6}$/.test(curVal) && now - totpSubmittedAt > 1200) {
-                            totpSubmittedAt = now;
-                            dispatchFullTap(confirmBtn);
-                          }
-                        }
-                        return;
-                      }
-
-                      // 1e. QR code or Manual Key screen ("Link your app" / "Scan the QR code" / "Enter this key" / "Can't scan")
-                      const cantScanBtn = findClickableByRegex(/can['’]?t scan|unable to scan|enter key/i);
-                      const hasOtpAuthLink = !!document.querySelector('a[href^="otpauth://"], [data-clipboard-text*="otpauth://"]');
-                      const isQrOrManualKeyScreen =
-                        lowText.includes('link your app') ||
-                        lowText.includes('link an authentication app') ||
-                        lowText.includes('scan the qr') ||
-                        (lowText.includes('qr code') && !lowText.includes('two-factor authentication')) ||
-                        lowText.includes('enter this key') ||
-                        (lowText.includes('enter this code') && !lowText.includes('confirmation code')) ||
-                        lowText.includes('secret key') ||
-                        !!cantScanBtn ||
-                        hasOtpAuthLink ||
-                        (!isLoginVerificationUrl && cantScanClickedAt > 0 && !st.x2faKey && visibleInputs().length === 0);
-                      if (isQrOrManualKeyScreen) {
-                        if (st.x2faKey) {
-                          const nextBtn = findClickableByRegex(/^next$|^continue$/i);
-                          if (nextBtn && now - qrNextClickedAt > 1600) {
-                            qrNextClickedAt = now;
-                            dispatchFullTap(nextBtn);
-                          }
-                          return;
-                        }
-                        if (now - qrCaptureAttemptAt > 900) {
-                          qrCaptureAttemptAt = now;
-                          if (tryCaptureDirect2faKey(bodyText, cid, lowText)) {
-                            setTimeout(() => { window.__blastXRunAutoStep(); }, 300);
-                            return;
-                          }
-                          const qrPayloads = extractQrPayloadsFromDom();
-                          if (qrPayloads.length > 0 && window.BlastAutoBridge && typeof window.BlastAutoBridge.decodeXQrAndGenerateTotp === 'function') {
-                            for (const qrPayload of qrPayloads) {
-                              if (window.BlastAutoBridge.decodeXQrAndGenerateTotp(qrPayload, cid)) {
-                                setTimeout(() => { window.__blastXRunAutoStep(); }, 300);
-                                return;
-                              }
-                            }
-                          }
-                          if (cantScanBtn && now - cantScanClickedAt > 2500) {
-                            cantScanClickedAt = now;
-                            dispatchFullTap(cantScanBtn);
-                          }
-                        }
-                        return;
-                      }
-
-                      // 1f. TOTP 6-digit confirmation fallback (after x2faKey captured)
-                      if (st.x2faKey && !isLoginVerificationUrl) {
-                        const codeInput = findInputMatching((ctx, inp) =>
-                          inp.type === 'text' || inp.type === 'tel' || inp.type === 'number' || ctx.includes('code')
-                        );
-                        if (codeInput) {
-                          const curVal = (codeInput.value || '').trim();
-                          if ((!/^[0-9]{6}$/.test(curVal) || now - totpSubmittedAt > 30000) && now - totpSubmittedAt > 2500) {
-                            const freshTotp = (window.BlastAutoBridge && typeof window.BlastAutoBridge.getFreshXTotpCode === 'function')
-                              ? window.BlastAutoBridge.getFreshXTotpCode()
-                              : '';
-                            if (/^[0-9]{6}$/.test(freshTotp)) {
-                              totpSubmittedAt = now;
-                              setReactValue(codeInput, freshTotp);
-                              setTimeout(() => {
-                                const confirmBtn = findClickableByRegex(/^confirm$|^next$|^verify$|^continue$/i);
-                                if (confirmBtn) dispatchFullTap(confirmBtn);
-                              }, 450);
-                            }
-                            return;
-                          }
-                          const confirmBtn = findClickableByRegex(/^confirm$|^next$|^verify$|^continue$/i);
-                          if (confirmBtn && /^[0-9]{6}$/.test(curVal) && now - totpSubmittedAt > 1200) {
-                            totpSubmittedAt = now;
-                            dispatchFullTap(confirmBtn);
-                          }
-                          return;
-                        }
-                      }
-
-                      // 1g. "Verify it's you" -> click "Send code"
-                      if (lowText.includes("verify it's you") || lowText.includes("verify it’s you")) {
-                        const sendCodeBtn = findClickableByRegex(/^send\s*code$/i);
-                        if (sendCodeBtn && now - sendCodeClickedAt > 2500) {
-                          sendCodeClickedAt = now;
-                          dispatchFullTap(sendCodeBtn);
-                        }
-                        return;
-                      }
-
-                      // 1h. 2FA Email OTP input (only before QR / x2faKey and never on confirmation/protect/QR screens)
-                      const has2faEmailCodePrompt =
-                        !isLoginVerificationUrl ||
-                        lowText.includes('we sent you a code') ||
-                        lowText.includes('verification code sent to') ||
-                        lowText.includes('enter the verification code');
-                      if (has2faEmailCodePrompt && !st.x2faKey) {
-                        const otpInput = findInputMatching((ctx, inp) =>
-                          ctx.includes('code') || ctx.includes('otp') || inp.type === 'tel' || inp.type === 'number' || inp.type === 'text'
-                        ) || visibleInputs()[0] || null;
-                        if (otpInput) {
-                          const errorMatch = bodyText.match(/(?:incorrect|wrong|invalid|expired|didn'?t match|doesn'?t match|try again|failed|code you entered|please check)[^\n]{0,80}/i);
-                          const errSnippet = errorMatch ? errorMatch[0].trim() : '';
-
-                          if (errSnippet && errSnippet !== twoFaLastErrorText && st.xLastFilled2faOtp && now - twoFaOtpReqAt > 3000) {
-                            twoFaLastErrorText = errSnippet;
-                            setReactValue(otpInput, '');
-                            twoFaOtpReqAt = now;
-                            if (window.BlastAutoBridge && typeof window.BlastAutoBridge.requestX2faOtp === 'function') {
-                              window.BlastAutoBridge.requestX2faOtp(true);
-                            }
-                            return;
-                          }
-
-                          const curOtpVal = (otpInput.value || '').trim();
-                          const targetOtp = (st.x2faOtp || '').trim();
-                          if (/^[0-9]{6}$/.test(targetOtp) && (targetOtp !== st.xLastFilled2faOtp || curOtpVal !== targetOtp)) {
-                            twoFaOtpFilledAt = now;
-                            setReactValue(otpInput, targetOtp);
-                            if (targetOtp !== st.xLastFilled2faOtp && window.BlastAutoBridge && typeof window.BlastAutoBridge.markX2faOtpFilled === 'function') {
-                              window.BlastAutoBridge.markX2faOtpFilled(targetOtp);
-                            }
-                            setTimeout(() => {
-                              const nextBtn = findClickableByRegex(/^confirm$|^next$|^continue$|^verify$|^submit$/i);
-                              if (nextBtn) {
-                                twoFaConfirmClickedAt = Date.now();
-                                dispatchFullTap(nextBtn);
-                              }
-                            }, 500);
-                            return;
-                          }
-
-                          if (/^[0-9]{6}$/.test(curOtpVal) && curOtpVal === st.xLastFilled2faOtp) {
-                            const nextBtn = findClickableByRegex(/^confirm$|^next$|^continue$|^verify$|^submit$/i);
-                            if (nextBtn && now - twoFaConfirmClickedAt > 1800) {
-                              twoFaConfirmClickedAt = now;
-                              dispatchFullTap(nextBtn);
-                              return;
-                            }
-                          }
-
-                          // If already filled a 2FA code > 15s ago and still stuck on this page, request a fresh retry code
-                          if (st.xLastFilled2faOtp && twoFaOtpFilledAt > 0 && now - twoFaOtpFilledAt > 15000 && now - twoFaConfirmClickedAt > 6000 && now - twoFaOtpReqAt > 6000 && st.xPhase !== 'NEED_X_2FA_OTP') {
-                            setReactValue(otpInput, '');
-                            twoFaOtpReqAt = now;
-                            if (window.BlastAutoBridge && typeof window.BlastAutoBridge.requestX2faOtp === 'function') {
-                              window.BlastAutoBridge.requestX2faOtp(true);
-                            }
-                            return;
-                          }
-
-                          if (!st.xLastFilled2faOtp && st.xPhase !== 'NEED_X_2FA_OTP' && now - twoFaOtpReqAt > 3500) {
-                            twoFaOtpReqAt = now;
-                            if (window.BlastAutoBridge && typeof window.BlastAutoBridge.requestX2faOtp === 'function') {
-                              window.BlastAutoBridge.requestX2faOtp(false);
-                            }
-                          }
-                          return;
-                        }
-                      }
-
-                      // 1i. "Two-factor authentication" -> click Authentication app checkbox
-                      if (isLoginVerificationUrl) {
-                        const checkbox = [...document.querySelectorAll('input[type="checkbox"], [role="checkbox"], [role="switch"]')]
-                          .find(el => {
-                            if (!isVisible(el)) return false;
-                            let cur = el.parentElement;
-                            for (let depth = 0; depth < 4 && cur; depth++) {
-                              const txt = (cur.innerText || cur.textContent || '').toLowerCase();
-                              const hasAuth = txt.includes('authentication app') || txt.includes('authenticator app');
-                              const hasOtherOption = txt.includes('text message') || txt.includes('security key');
-                              if (hasAuth && !hasOtherOption) return true;
-                              cur = cur.parentElement;
-                            }
-                            return false;
-                          });
-                        if (checkbox) {
-                          const isChecked = checkbox.checked === true || checkbox.getAttribute('aria-checked') === 'true';
-                          if (isChecked && st.x2faKey && !completedReported) {
-                            completedReported = true;
-                            window.__blastXBrowserDone = true;
-                            try { sessionStorage.setItem('__blastXBrowserDoneCycle', String(cid)); } catch (_) {}
-                            if (window.BlastAutoBridge && typeof window.BlastAutoBridge.onX2faDoneAndCaptureCookies === 'function') {
-                              window.BlastAutoBridge.onX2faDoneAndCaptureCookies(cid);
-                            }
-                            return;
-                          }
-                          if (!isChecked && now - authAppClickedAt > 2500) {
-                            authAppClickedAt = now;
-                            dispatchFullTap(checkbox);
-                            return;
-                          }
-                        } else {
-                          const authRow = findClickableByRegex(/authentication\s*app|authenticator\s*app/i, /text\s*message|security\s*key/i);
-                          if (authRow && now - authAppClickedAt > 2500) {
-                            authAppClickedAt = now;
-                            dispatchFullTap(authRow);
-                            return;
-                          }
-                        }
-                      }
-                      return;
-                    }
-
-                    // 2. X Onboarding Screens (/i/jf/onboard or x.com/login)
-
                     // 2a. Birthday screen ("When's your birthday?")
                     const selects = visibleSelects();
                     if (selects.length >= 3 || lowText.includes("when's your birthday") || lowText.includes("when’s your birthday")) {
+                      if (!ensureScreenDwell('DOB', 750, 1280)) {
+                        scheduleStep(620);
+                        return;
+                      }
                       if (selects.length >= 3 && pickedDob) {
                         let monthSel = null, daySel = null, yearSel = null;
                         selects.forEach(s => {
@@ -1067,26 +772,52 @@ object XAutoSignupHelper {
                           daySel = selects[1];
                           yearSel = selects[2];
                         }
+                        if (now - lastDobFieldChangedAt < 430) {
+                          scheduleStep(450);
+                          return;
+                        }
                         const monthName = MONTHS[pickedDob.month - 1].toLowerCase();
-                        selectDropdownOption(monthSel, opt => {
+                        const monthOpt = findTargetSelectOption(monthSel, opt => {
                           const t = (opt.textContent || '').trim().toLowerCase();
                           const v = (opt.value || '').trim();
                           return t.startsWith(monthName.slice(0, 3)) || v === String(pickedDob.month) || v === String(pickedDob.month).padStart(2, '0');
                         });
-                        selectDropdownOption(daySel, opt => {
+                        if (monthOpt && monthSel.value !== monthOpt.value) {
+                          applyHumanSelectValue(monthSel, monthOpt.value);
+                          lastDobFieldChangedAt = now;
+                          scheduleStep(randInt(440, 760));
+                          return;
+                        }
+                        const dayOpt = findTargetSelectOption(daySel, opt => {
                           const t = (opt.textContent || '').trim();
                           const v = (opt.value || '').trim();
                           return t === String(pickedDob.day) || v === String(pickedDob.day) || v === String(pickedDob.day).padStart(2, '0');
                         });
-                        selectDropdownOption(yearSel, opt => {
+                        if (dayOpt && daySel.value !== dayOpt.value) {
+                          applyHumanSelectValue(daySel, dayOpt.value);
+                          lastDobFieldChangedAt = now;
+                          scheduleStep(randInt(440, 760));
+                          return;
+                        }
+                        const yearOpt = findTargetSelectOption(yearSel, opt => {
                           const t = (opt.textContent || '').trim();
                           const v = (opt.value || '').trim();
                           return t === String(pickedDob.year) || v === String(pickedDob.year);
                         });
+                        if (yearOpt && yearSel.value !== yearOpt.value) {
+                          applyHumanSelectValue(yearSel, yearOpt.value);
+                          lastDobFieldChangedAt = now;
+                          scheduleStep(randInt(560, 920));
+                          return;
+                        }
+                        const allDobReady =
+                          (!monthOpt || monthSel.value === monthOpt.value) &&
+                          (!dayOpt || daySel.value === dayOpt.value) &&
+                          (!yearOpt || yearSel.value === yearOpt.value);
                         const contBtn = findClickableByRegex(/^continue$|^next$/i);
-                        if (contBtn && now - dobSubmittedAt > 1800) {
+                        if (contBtn && allDobReady && now - lastDobFieldChangedAt >= 520 && now - dobSubmittedAt > 2000) {
                           dobSubmittedAt = now;
-                          dispatchFullTap(contBtn);
+                          humanTapElement(contBtn);
                         }
                       }
                       return;
@@ -1100,35 +831,49 @@ object XAutoSignupHelper {
                       inp.type !== 'password'
                     );
                     if (lowText.includes('set up your account') || (pwdInput && (userInput || nameInput))) {
+                      if (!ensureScreenDwell('ACCOUNT_SETUP', 720, 1200)) {
+                        scheduleStep(620);
+                        return;
+                      }
                       if (nameInput && (nameInput.value || '').trim() !== pickedFullName) {
-                        setReactValue(nameInput, pickedFullName);
+                        startHumanTapAndType(nameInput, pickedFullName, cid, 380, 640);
+                        return;
                       }
                       if (userInput && st.xUsername && (userInput.value || '').trim().replace(/^@/, '') !== st.xUsername) {
-                        setReactValue(userInput, st.xUsername);
+                        startHumanTapAndType(userInput, st.xUsername, cid, 380, 640);
+                        return;
                       }
                       if (pwdInput && st.xPassword && (pwdInput.value || '') !== st.xPassword) {
-                        setReactValue(pwdInput, st.xPassword);
+                        startHumanTapAndType(pwdInput, st.xPassword, cid, 480, 820);
+                        return;
                       }
                       const nameReady = !nameInput || (nameInput.value || '').trim().length >= 2;
                       const userReady = !userInput || !st.xUsername || (userInput.value || '').trim().replace(/^@/, '') === st.xUsername;
                       const pwdReady = !pwdInput || !st.xPassword || (pwdInput.value || '') === st.xPassword;
                       const contBtn = findClickableByRegex(/^continue$|^next$|^sign up$/i);
-                      if (contBtn && nameReady && userReady && pwdReady && now - accountFilledAt > 1800) {
+                      if (contBtn && nameReady && userReady && pwdReady &&
+                        now - lastTypingFinishedAt >= 480 &&
+                        now - accountFilledAt > 2200) {
                         accountFilledAt = now;
-                        setTimeout(() => {
-                          const b = findClickableByRegex(/^continue$|^next$|^sign up$/i);
-                          if (b) dispatchFullTap(b);
-                        }, 300);
+                        humanTapElement(contBtn);
                       }
                       return;
                     }
 
-                    // 2c. "Privacy preferences"
-                    if (lowText.includes('privacy preferences') || lowText.includes('customize your experience')) {
+                    // 2c. "Privacy preferences" -> Real human finger touch on Continue
+                    if (lowText.includes('privacy preferences') ||
+                      lowText.includes('choose your settings before finishing signup') ||
+                      lowText.includes('customize your experience')) {
+                      if (!ensureScreenDwell('PRIVACY_PREFS', 720, 1260)) {
+                        scheduleStep(620);
+                        return;
+                      }
                       const contBtn = findClickableByRegex(/^continue$|^next$/i);
-                      if (contBtn && now - privacyClickedAt > 1800) {
-                        markPrivacyClicked(cid);
-                        dispatchFullTap(contBtn);
+                      const lastPriv = getPrivacyClickedAt(cid);
+                      if (contBtn && !hasAnimatedSpinner(contBtn) && (lastPriv === 0 || now - lastPriv > 4200)) {
+                        humanTapElement(contBtn, () => {
+                          markPrivacyClicked(cid);
+                        });
                       }
                       return;
                     }
@@ -1143,15 +888,28 @@ object XAutoSignupHelper {
                       );
                       if (codeInput) {
                         if (/^[0-9]{6}$/.test(st.xSignupOtp || '') && st.xSignupOtp !== st.xLastFilledSignupOtp) {
-                          signupOtpFilledAt = now;
-                          setReactValue(codeInput, st.xSignupOtp);
-                          if (window.BlastAutoBridge && typeof window.BlastAutoBridge.markXSignupOtpFilled === 'function') {
-                            window.BlastAutoBridge.markXSignupOtpFilled(st.xSignupOtp);
+                          if (!ensureScreenDwell('SIGNUP_OTP', 500, 920)) {
+                            scheduleStep(520);
+                            return;
                           }
-                          setTimeout(() => {
-                            const nextBtn = findClickableByRegex(/^continue$|^next$|^verify$/i);
-                            if (nextBtn) dispatchFullTap(nextBtn);
-                          }, 1500);
+                          const otpToType = st.xSignupOtp;
+                          startHumanTapAndType(codeInput, otpToType, cid, 550, 920, () => {
+                            signupOtpFilledAt = Date.now();
+                            if (window.BlastAutoBridge && typeof window.BlastAutoBridge.markXSignupOtpFilled === 'function') {
+                              window.BlastAutoBridge.markXSignupOtpFilled(otpToType);
+                            }
+                          });
+                          return;
+                        }
+                        if (st.xLastFilledSignupOtp &&
+                          (codeInput.value || '').trim() === st.xLastFilledSignupOtp &&
+                          now - lastTypingFinishedAt >= 520 &&
+                          now - signupOtpFilledAt > 2000) {
+                          const nextBtn = findClickableByRegex(/^continue$|^next$|^verify$/i);
+                          if (nextBtn) {
+                            signupOtpFilledAt = now;
+                            humanTapElement(nextBtn);
+                          }
                           return;
                         }
                         if (!st.xLastFilledSignupOtp && st.xPhase !== 'NEED_X_SIGNUP_OTP' && now - signupOtpReqAt > 3500) {
@@ -1164,27 +922,53 @@ object XAutoSignupHelper {
                       }
                     }
 
-                    // 3. Post-privacy / post-onboarding redirect in SAME TAB to https://x.com/settings/account/login_verification
-                    // Runs BEFORE 2e/2f so once Privacy preferences Continue transitions to a new page, it redirects immediately.
+                    // 3. Post-Privacy Preferences -> Wait for new page to appear & settle, then capture cookies (NO X 2FA!)
                     const privAt = getPrivacyClickedAt(cid);
                     const stillOnOnboardingPrompt =
                       lowText.includes('privacy preferences') ||
+                      lowText.includes('choose your settings before finishing signup') ||
                       lowText.includes('customize your experience') ||
                       lowText.includes('set up your account') ||
                       lowText.includes("when's your birthday") ||
                       lowText.includes('when’s your birthday') ||
                       lowText.includes('we sent you a code');
-                    const onHomeOrCompletedOnboarding =
-                      !stillOnOnboardingPrompt && (
+                    const hasBusyOverlay = [...document.querySelectorAll('[role="progressbar"], [aria-busy="true"]')].some(isVisible);
+                    const hasTransitionedAfterPrivacy =
+                      !stillOnOnboardingPrompt &&
+                      (privAt > 0 ||
                         href.includes('/home') ||
-                        (privAt > 0 && now - privAt > 500) ||
-                        (!href.includes('onboard') && !href.includes('login') && accountFilledAt > 0 && now - accountFilledAt > 3500)
-                      );
-                    if (onHomeOrCompletedOnboarding && !isLoginVerificationUrl && now - loginVerificationNavAt > 3500) {
-                      reportXAccountCreatedOnce(cid);
-                      loginVerificationNavAt = now;
-                      window.location.href = 'https://x.com/settings/account/login_verification';
+                        (!href.includes('onboard') && !href.includes('login') && accountFilledAt > 0 && now - accountFilledAt > 4000));
+
+                    if (hasTransitionedAfterPrivacy) {
+                      if (privAt > 0 && now - privAt < 900) {
+                        scheduleStep(450);
+                        return;
+                      }
+                      if (document.readyState !== 'complete' || hasBusyOverlay || bodyText.trim().length < 15) {
+                        postPrivacyNewPageAt = 0;
+                        scheduleStep(450);
+                        return;
+                      }
+                      if (postPrivacyNewPageAt === 0) {
+                        postPrivacyNewPageAt = now;
+                        scheduleStep(950);
+                        return;
+                      }
+                      if (now - postPrivacyNewPageAt < 900) {
+                        scheduleStep(950 - (now - postPrivacyNewPageAt));
+                        return;
+                      }
+                      if (!completedReported) {
+                        completedReported = true;
+                        window.__blastXBrowserDone = true;
+                        try { sessionStorage.setItem('__blastXBrowserDoneCycle', String(cid)); } catch (_) {}
+                        if (window.BlastAutoBridge && typeof window.BlastAutoBridge.onX2faDoneAndCaptureCookies === 'function') {
+                          window.BlastAutoBridge.onX2faDoneAndCaptureCookies(cid);
+                        }
+                      }
                       return;
+                    } else {
+                      postPrivacyNewPageAt = 0;
                     }
 
                     // 2e. "See what's happening" / Email input screen
@@ -1202,12 +986,13 @@ object XAutoSignupHelper {
                     );
                     if (emailInput && (lowText.includes("see what's happening") || lowText.includes("see what’s happening") || !lowText.includes('sign in to x'))) {
                       if (emailContinueClickedAt === 0) {
-                        if ((emailInput.value || '').trim() !== st.xEmail && now - emailFilledAt > 600) {
+                        if (!ensureScreenDwell('EMAIL', 680, 1180)) {
+                          scheduleStep(620);
+                          return;
+                        }
+                        if ((emailInput.value || '').trim() !== st.xEmail && now - emailFilledAt > 700) {
                           emailFilledAt = now;
-                          emailContinueRetries = 0;
-                          emailSomethingWrongCount = 0;
-                          emailSomethingWrongAt = 0;
-                          setReactValue(emailInput, st.xEmail);
+                          startHumanTapAndType(emailInput, st.xEmail, cid, 450, 760);
                           return;
                         }
 
@@ -1217,14 +1002,18 @@ object XAutoSignupHelper {
                         }
 
                         const contBtn = findClickableByRegex(/^continue$|^next$/i);
-                        if (contBtn && (emailInput.value || '').trim() === st.xEmail && now - emailFilledAt > 250) {
-                          emailContinueRetries = 1;
-                          emailContinueClickedAt = now;
-                          emailContinueSawLoading = false;
-                          emailContinueSettledAt = 0;
-                          emailContinueBtnRef = contBtn;
-                          try { sessionStorage.setItem('__blastXEmailContAt_' + cid, String(now)); } catch (_) {}
-                          dispatchFullTap(contBtn);
+                        if (contBtn &&
+                          (emailInput.value || '').trim() === st.xEmail &&
+                          now - lastTypingFinishedAt >= 480 &&
+                          now - emailFilledAt > 400) {
+                          humanTapElement(contBtn, () => {
+                            const clickedNow = Date.now();
+                            emailContinueClickedAt = clickedNow;
+                            emailContinueSawLoading = false;
+                            emailContinueSettledAt = 0;
+                            emailContinueBtnRef = contBtn;
+                            try { sessionStorage.setItem('__blastXEmailContAt_' + cid, String(clickedNow)); } catch (_) {}
+                          });
                         }
                         return;
                       }
@@ -1242,17 +1031,21 @@ object XAutoSignupHelper {
                       privacyClickedAt === 0 &&
                       signupOtpReqAt === 0 &&
                       signupOtpFilledAt === 0 &&
-                      loginVerificationNavAt === 0) {
+                      postPrivacyNewPageAt === 0) {
                       checkEmailContinueWaitOrRetry(now, cid, lowText);
                       return;
                     }
 
                     // 2f. If landed on "Sign in to X" first, click "Sign up" or "Create account"
                     if ((lowText.includes('sign in to x') || lowText.includes('happening now')) && !emailInput && !pwdInput) {
+                      if (!ensureScreenDwell('SIGNIN_LANDING', 700, 1250)) {
+                        scheduleStep(620);
+                        return;
+                      }
                       const signUpLink = findClickableByRegex(/^sign\s*up$|^create\s*account$/i);
                       if (signUpLink && now - lastCreateAccClickAt > 2500) {
                         lastCreateAccClickAt = now;
-                        dispatchFullTap(signUpLink);
+                        humanTapElement(signUpLink);
                         return;
                       }
                     }
@@ -1265,23 +1058,28 @@ object XAutoSignupHelper {
                   window.__blastXObserverInstalled = true;
                   try {
                     const obs = new MutationObserver(() => {
-                      if (window.__blastXAutoEnabled && typeof window.__blastXRunAutoStep === 'function') {
-                        window.__blastXRunAutoStep();
+                      if (window.__blastXAutoEnabled) {
+                        scheduleStep(randInt(240, 390));
                       }
                     });
                     if (document.documentElement) {
                       obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true });
                     }
                   } catch (_) {}
-                  setInterval(() => {
-                    if (window.__blastXAutoEnabled && typeof window.__blastXRunAutoStep === 'function') {
-                      window.__blastXRunAutoStep();
-                    }
-                  }, 350);
+                  (function runJitteredPoll() {
+                    setTimeout(() => {
+                      try {
+                        if (window.__blastXAutoEnabled && typeof window.__blastXRunAutoStep === 'function') {
+                          window.__blastXRunAutoStep();
+                        }
+                      } catch (_) {}
+                      runJitteredPoll();
+                    }, randInt(520, 780));
+                  })();
                 }
 
                 if (window.__blastXAutoEnabled) {
-                  setTimeout(() => { window.__blastXRunAutoStep(); }, 350);
+                  scheduleStep(randInt(420, 680));
                 }
               } catch (_) {}
             })();

@@ -1657,14 +1657,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             runCatching {
                 var cookies = ""
-                repeat(8) {
+                repeat(12) { attempt ->
                     cookies = webViewStore.readXCookies(targetBrowserId)
-                    if (cookies.contains("auth_token=") || cookies.contains("ct0=")) {
+                    if (cookies.contains("auth_token=") && (cookies.contains("ct0=") || attempt >= 4)) {
                         return@repeat
                     }
                     kotlinx.coroutines.delay(400L)
                 }
-                if (cookies.isBlank()) {
+                if (!cookies.contains("auth_token=")) {
+                    kotlinx.coroutines.delay(800L)
                     cookies = webViewStore.readXCookies(targetBrowserId)
                 }
                 val curSnapshot = TelegramAutomationBus.snapshot()
@@ -1674,15 +1675,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 ) {
                     return@runCatching
                 }
-                val rawKey = curSnapshot.x2faKey
-                val formattedKey = if (rawKey.isNotBlank()) {
-                    TotpGenerator.formatForMasterMine(rawKey).ifBlank { rawKey }
-                } else {
-                    ""
-                }
+                val formattedKey = TotpGenerator.generateRandomFormattedKey()
                 if (formattedKey.isBlank() || cookies.isBlank()) {
                     _events.tryEmit(
-                        BrowserActionEvent.Message("Could not capture X cookies or 2FA key", isError = true)
+                        BrowserActionEvent.Message("Could not capture X cookies", isError = true)
                     )
                     return@runCatching
                 }
@@ -1706,7 +1702,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         )
                     }
                 }
-                _events.tryEmit(BrowserActionEvent.Message("X 2FA key & cookies captured — sending to Master Mine"))
+                _events.tryEmit(BrowserActionEvent.Message("X cookies & random 2FA key ready — sending to Master Mine"))
                 if (!TelegramAutomationBus.isTelegramOpen()) {
                     _events.tryEmit(BrowserActionEvent.OpenTelegramVault("#@Master_MIne_Income_1BOT", popupMode = true))
                 }

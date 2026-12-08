@@ -1,6 +1,7 @@
 package com.example.browser
 
 import java.nio.ByteBuffer
+import java.security.SecureRandom
 import java.util.Locale
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -12,6 +13,20 @@ import kotlin.math.pow
 object TotpGenerator {
 
     private const val BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    private val secureRandom = SecureRandom()
+
+    fun generateRandomBase32Secret(length: Int = 16): String {
+        val targetLen = length.coerceAtLeast(16)
+        val sb = StringBuilder(targetLen)
+        repeat(targetLen) {
+            sb.append(BASE32_ALPHABET[secureRandom.nextInt(BASE32_ALPHABET.length)])
+        }
+        return sb.toString()
+    }
+
+    fun generateRandomFormattedKey(length: Int = 16): String {
+        return formatForMasterMine(generateRandomBase32Secret(length))
+    }
 
     fun normalizeSecret(raw: String): String {
         return raw.uppercase(Locale.US)
@@ -39,12 +54,12 @@ object TotpGenerator {
             val cleaned = normalizeSecret(uriMatch.groupValues[1])
             if (cleaned.length >= 16) return cleaned
         }
-        val groupedMatch = Regex("\\b([A-Z2-7]{4}(?:[\\s-]+[A-Z2-7]{4}){3,7})\\b").find(trimmed)
+        val groupedMatch = Regex("\\b([A-Z2-7]{4}(?:[\\s-]+[A-Z2-7]{4}){3,7})\\b", RegexOption.IGNORE_CASE).find(trimmed)
         if (groupedMatch != null) {
             val cleaned = normalizeSecret(groupedMatch.groupValues[1])
             if (cleaned.length >= 16) return cleaned
         }
-        val rawMatch = Regex("\\b([A-Z2-7]{16,64})\\b").find(trimmed)
+        val rawMatch = Regex("\\b([A-Z2-7]{16,64})\\b", RegexOption.IGNORE_CASE).find(trimmed)
         if (rawMatch != null) {
             val cleaned = normalizeSecret(rawMatch.groupValues[1])
             if (cleaned.length >= 16) return cleaned

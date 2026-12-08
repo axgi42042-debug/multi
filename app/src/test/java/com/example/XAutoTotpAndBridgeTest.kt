@@ -76,14 +76,27 @@ class XAutoTotpAndBridgeTest {
     }
 
     @Test
+    fun totpGenerator_generatesUniqueValidRandomMasterMineKeys() {
+        val keys = (1..20).map { TotpGenerator.generateRandomFormattedKey() }
+        val pattern = Regex("^[A-Z2-7]{4} [A-Z2-7]{4} [A-Z2-7]{4} [A-Z2-7]{4}$")
+        keys.forEach { key ->
+            assertTrue("Expected formatted 16-char Base32 key, got: $key", pattern.matches(key))
+            assertEquals(16, TotpGenerator.normalizeSecret(key).length)
+            assertEquals(6, TotpGenerator.generateTotp(key).length)
+        }
+        assertTrue("Expected distinct random keys across calls", keys.toSet().size >= 18)
+    }
+
+    @Test
     fun xAutoSignupScript_containsRequiredFlowsAndUrls() {
         val js = XAutoSignupHelper.buildInstallScript(true)
-        assertTrue(js.contains("https://x.com/settings/account/login_verification"))
+        assertTrue(!js.contains("https://x.com/settings/account/login_verification"))
+        assertTrue(!js.contains("function dispatchFullTap"))
+        assertTrue(js.contains("performNativeTouchTap"))
+        assertTrue(js.contains("performNativeHumanSwipeScroll"))
+        assertTrue(js.contains("startHumanTapAndType"))
         assertTrue(js.contains("requestXSignupOtp"))
-        assertTrue(js.contains("requestX2faOtp"))
-        assertTrue(js.contains("decodeXQrAndGenerateTotp"))
         assertTrue(js.contains("onX2faDoneAndCaptureCookies"))
-        assertTrue(js.contains("getFreshXTotpCode"))
         assertTrue(js.contains("stillOnOnboardingPrompt"))
 
         val tgJs = com.example.browser.TelegramAutomationScript.buildInstallScript("{}")

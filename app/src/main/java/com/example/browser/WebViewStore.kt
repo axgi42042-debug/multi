@@ -15,8 +15,11 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Base64
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -61,9 +64,11 @@ import java.net.URL
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLSocketFactory
 import kotlin.coroutines.resume
+import kotlin.random.Random
 
 data class WebViewCallbacks(
     val onPageStarted: (tabId: String, url: String) -> Unit,
@@ -413,6 +418,8 @@ class WebViewStore(private val appContext: Context) {
         private val appContext: Context,
         private val holder: WebViewHolder
     ) {
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private val nativeTouchActive = AtomicBoolean(false)
         @JavascriptInterface
         fun getStateJson(): String {
             if (!holder.autoSignupEnabled) {
@@ -620,6 +627,255 @@ class WebViewStore(private val appContext: Context) {
                 holder.latestCallbacks?.onXCompletedAndSendToTelegram?.invoke(holder.browserId, targetCid)
             }
         }
+
+        @JavascriptInterface
+        fun isNativeTouchBusy(): Boolean {
+            return nativeTouchActive.get()
+        }
+
+        @JavascriptInterface
+        fun performNativeTouchTap(cssX: Double, cssY: Double, cssInnerWidth: Double): Boolean {
+            if (!isActiveBoundXCycle() && !holder.autoSignupEnabled) return false
+            if (!nativeTouchActive.compareAndSet(false, true)) return false
+            val webView = holder.webView
+            val latch = java.util.concurrent.CountDownLatch(1)
+            var dispatched = false
+            webView.post {
+                try {
+                    val w = webView.width
+                    val h = webView.height
+                    if (!webView.isAttachedToWindow || webView.visibility != View.VISIBLE || w <= 0 || h <= 0) {
+                        nativeTouchActive.set(false)
+                        return@post
+                    }
+                    val scale = if (cssInnerWidth > 0.0) {
+                        w.toFloat() / cssInnerWidth.toFloat()
+                    } else {
+                        @Suppress("DEPRECATION")
+                        webView.scale
+                    }.coerceAtLeast(0.5f)
+                    val targetX = (cssX.toFloat() * scale).coerceIn(2f, (w - 2).coerceAtLeast(2).toFloat())
+                    val targetY = (cssY.toFloat() * scale).coerceIn(2f, (h - 2).coerceAtLeast(2).toFloat())
+                    if (!webView.hasFocus()) {
+                        runCatching { webView.requestFocus() }
+                    }
+                    val downTime = SystemClock.uptimeMillis()
+                    val basePressure = 0.44f + Random.nextFloat() * 0.22f
+                    val baseSize = 0.08f + Random.nextFloat() * 0.06f
+                    val major = 18f + Random.nextFloat() * 14f
+                    val minor = 14f + Random.nextFloat() * 10f
+
+                    fun dispatchFinger(eventTime: Long, action: Int, px: Float, py: Float, pressure: Float) {
+                        val props = arrayOf(
+                            MotionEvent.PointerProperties().apply {
+                                id = 0
+                                toolType = MotionEvent.TOOL_TYPE_FINGER
+                            }
+                        )
+                        val coords = arrayOf(
+                            MotionEvent.PointerCoords().apply {
+                                x = px
+                                y = py
+                                this.pressure = pressure
+                                size = baseSize
+                                touchMajor = major
+                                touchMinor = minor
+                            }
+                        )
+                        val ev = MotionEvent.obtain(
+                            downTime,
+                            eventTime,
+                            action,
+                            1,
+                            props,
+                            coords,
+                            0,
+                            0,
+                            1f,
+                            1f,
+                            0,
+                            0,
+                            InputDevice.SOURCE_TOUCHSCREEN,
+                            0
+                        )
+                        try {
+                            webView.dispatchTouchEvent(ev)
+                        } finally {
+                            ev.recycle()
+                        }
+                    }
+
+                    dispatchFinger(downTime, MotionEvent.ACTION_DOWN, targetX, targetY, basePressure)
+                    dispatched = true
+
+                    val moveDelayMs = Random.nextLong(22L, 46L)
+                    val upDelayMs = Random.nextLong(68L, 122L)
+                    val driftX1 = (Random.nextFloat() - 0.5f) * 2.2f
+                    val driftY1 = (Random.nextFloat() - 0.5f) * 2.2f
+                    val driftX2 = driftX1 + (Random.nextFloat() - 0.5f) * 1.4f
+                    val driftY2 = driftY1 + (Random.nextFloat() - 0.5f) * 1.4f
+
+                    mainHandler.postDelayed({
+                        runCatching {
+                            if (webView.isAttachedToWindow) {
+                                dispatchFinger(
+                                    downTime + moveDelayMs,
+                                    MotionEvent.ACTION_MOVE,
+                                    (targetX + driftX1).coerceIn(1f, (w - 1).toFloat()),
+                                    (targetY + driftY1).coerceIn(1f, (h - 1).toFloat()),
+                                    (basePressure + (Random.nextFloat() - 0.5f) * 0.05f).coerceIn(0.2f, 0.9f)
+                                )
+                            }
+                        }
+                    }, moveDelayMs)
+
+                    mainHandler.postDelayed({
+                        try {
+                            if (webView.isAttachedToWindow) {
+                                dispatchFinger(
+                                    downTime + upDelayMs,
+                                    MotionEvent.ACTION_UP,
+                                    (targetX + driftX2).coerceIn(1f, (w - 1).toFloat()),
+                                    (targetY + driftY2).coerceIn(1f, (h - 1).toFloat()),
+                                    (basePressure * 0.8f).coerceIn(0.15f, 0.8f)
+                                )
+                            }
+                        } catch (_: Throwable) {
+                        } finally {
+                            mainHandler.postDelayed({ nativeTouchActive.set(false) }, 25L)
+                        }
+                    }, upDelayMs)
+                } catch (_: Throwable) {
+                    nativeTouchActive.set(false)
+                    dispatched = false
+                } finally {
+                    latch.countDown()
+                }
+            }
+            runCatching { latch.await(300L, java.util.concurrent.TimeUnit.MILLISECONDS) }
+            if (!dispatched) {
+                nativeTouchActive.set(false)
+            }
+            return dispatched
+        }
+
+        @JavascriptInterface
+        fun performNativeHumanSwipeScroll(startCssY: Double, endCssY: Double, cssInnerWidth: Double): Boolean {
+            if (!isActiveBoundXCycle() && !holder.autoSignupEnabled) return false
+            if (!nativeTouchActive.compareAndSet(false, true)) return false
+            val webView = holder.webView
+            val latch = java.util.concurrent.CountDownLatch(1)
+            var dispatched = false
+            webView.post {
+                try {
+                    val w = webView.width
+                    val h = webView.height
+                    if (!webView.isAttachedToWindow || webView.visibility != View.VISIBLE || w <= 0 || h <= 0) {
+                        nativeTouchActive.set(false)
+                        return@post
+                    }
+                    val scale = if (cssInnerWidth > 0.0) {
+                        w.toFloat() / cssInnerWidth.toFloat()
+                    } else {
+                        @Suppress("DEPRECATION")
+                        webView.scale
+                    }.coerceAtLeast(0.5f)
+                    val startX = (w * (0.42f + Random.nextFloat() * 0.16f)).coerceIn(8f, (w - 8).toFloat())
+                    val endX = (startX + (Random.nextFloat() - 0.5f) * 28f).coerceIn(8f, (w - 8).toFloat())
+                    val startY = (startCssY.toFloat() * scale).coerceIn(12f, (h - 12).toFloat())
+                    val endY = (endCssY.toFloat() * scale).coerceIn(12f, (h - 12).toFloat())
+                    val downTime = SystemClock.uptimeMillis()
+                    val basePressure = 0.46f + Random.nextFloat() * 0.18f
+                    val baseSize = 0.09f + Random.nextFloat() * 0.05f
+                    val major = 20f + Random.nextFloat() * 12f
+                    val minor = 15f + Random.nextFloat() * 9f
+
+                    fun dispatchSwipePoint(eventTime: Long, action: Int, px: Float, py: Float, pressure: Float) {
+                        val props = arrayOf(
+                            MotionEvent.PointerProperties().apply {
+                                id = 0
+                                toolType = MotionEvent.TOOL_TYPE_FINGER
+                            }
+                        )
+                        val coords = arrayOf(
+                            MotionEvent.PointerCoords().apply {
+                                x = px
+                                y = py
+                                this.pressure = pressure
+                                size = baseSize
+                                touchMajor = major
+                                touchMinor = minor
+                            }
+                        )
+                        val ev = MotionEvent.obtain(
+                            downTime, eventTime, action, 1, props, coords,
+                            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0
+                        )
+                        try {
+                            webView.dispatchTouchEvent(ev)
+                        } finally {
+                            ev.recycle()
+                        }
+                    }
+
+                    dispatchSwipePoint(downTime, MotionEvent.ACTION_DOWN, startX, startY, basePressure)
+                    dispatched = true
+
+                    val steps = Random.nextInt(8, 12)
+                    val totalMs = Random.nextLong(280L, 390L)
+                    for (step in 1..steps) {
+                        val t = step.toFloat() / steps.toFloat()
+                        val eased = 1f - (1f - t) * (1f - t)
+                        val px = (startX + (endX - startX) * eased + (Random.nextFloat() - 0.5f) * 3f)
+                            .coerceIn(4f, (w - 4).toFloat())
+                        val py = (startY + (endY - startY) * eased).coerceIn(4f, (h - 4).toFloat())
+                        val stepDelay = (totalMs * t).toLong().coerceAtLeast(step * 18L)
+                        mainHandler.postDelayed({
+                            runCatching {
+                                if (webView.isAttachedToWindow) {
+                                    dispatchSwipePoint(
+                                        downTime + stepDelay,
+                                        MotionEvent.ACTION_MOVE,
+                                        px,
+                                        py,
+                                        (basePressure + (Random.nextFloat() - 0.5f) * 0.04f).coerceIn(0.25f, 0.85f)
+                                    )
+                                }
+                            }
+                        }, stepDelay)
+                    }
+
+                    val upDelay = totalMs + Random.nextLong(18L, 40L)
+                    mainHandler.postDelayed({
+                        try {
+                            if (webView.isAttachedToWindow) {
+                                dispatchSwipePoint(
+                                    downTime + upDelay,
+                                    MotionEvent.ACTION_UP,
+                                    endX,
+                                    endY,
+                                    (basePressure * 0.75f).coerceIn(0.2f, 0.75f)
+                                )
+                            }
+                        } catch (_: Throwable) {
+                        } finally {
+                            mainHandler.postDelayed({ nativeTouchActive.set(false) }, 60L)
+                        }
+                    }, upDelay)
+                } catch (_: Throwable) {
+                    nativeTouchActive.set(false)
+                    dispatched = false
+                } finally {
+                    latch.countDown()
+                }
+            }
+            runCatching { latch.await(300L, java.util.concurrent.TimeUnit.MILLISECONDS) }
+            if (!dispatched) {
+                nativeTouchActive.set(false)
+            }
+            return dispatched
+        }
+
         private fun captureWebViewRectBitmap(webView: WebView, rectSpec: String): Bitmap? {
             val parts = rectSpec.split(',')
             if (parts.size < 4) return null
@@ -1687,7 +1943,12 @@ class WebViewStore(private val appContext: Context) {
             val cm = getCookieManagerForBrowser(browserId)
             cm.flush()
             val merged = LinkedHashMap<String, String>()
-            listOf("https://x.com/", "https://twitter.com/", "https://api.x.com/").forEach { domain ->
+            listOf(
+                "https://twitter.com/",
+                "https://mobile.x.com/",
+                "https://api.x.com/",
+                "https://x.com/"
+            ).forEach { domain ->
                 val raw = cm.getCookie(domain).orEmpty()
                 raw.split(';').forEach { part ->
                     val trimmed = part.trim()
