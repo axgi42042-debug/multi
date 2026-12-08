@@ -93,15 +93,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.lifecycle.viewmodel.initializer
-import androidx.lifecycle.viewmodel.viewModelFactory
-import com.example.access.AccessGateState
-import com.example.access.AccessRepository
-import com.example.access.AccessViewModel
-import com.example.access.DeviceSecurityHelper
 import com.example.browser.AutomationBridgeState
 import com.example.browser.AutomationPhase
 import com.example.browser.TelegramAutomationScript
@@ -110,12 +101,9 @@ import com.example.browser.UrlUtils
 import com.example.browser.XAutomationPhase
 import com.example.ui.theme.BlastBrowserTheme
 import com.example.ui.theme.BlastEmeraldBright
-import com.google.firebase.Firebase
-import com.google.firebase.FirebaseApp
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -135,9 +123,6 @@ class TelegramActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        if (FirebaseApp.getApps(this).isEmpty()) {
-            FirebaseApp.initializeApp(this)
-        }
         ensureIsolatedDataDirectory()
         extractIntentTarget(intent)
         bridgeState.value = TelegramBridgeClient.getState(this)
@@ -154,48 +139,40 @@ class TelegramActivity : ComponentActivity() {
 
     @Composable
     private fun TelegramAccessGuard(content: @Composable () -> Unit) {
-        val currentUser = remember { Firebase.auth.currentUser }
-        if (currentUser == null) {
-            LaunchedEffect(Unit) {
-                switchBackToMainBrowser()
-                finish()
-            }
-            return
-        }
-        val uid = currentUser.uid
-        val accessViewModel: AccessViewModel = viewModel(
-            key = uid,
-            factory = viewModelFactory {
-                initializer {
-                    val app = checkNotNull(this[APPLICATION_KEY])
-                    val db = FirebaseFirestore.getInstance(app.getString(R.string.firestore_database_id))
-                    AccessViewModel(
-                        repository = AccessRepository(db),
-                        currentUserId = uid,
-                        deviceFingerprint = DeviceSecurityHelper.computeDeviceFingerprint(app),
-                        clonerViolation = DeviceSecurityHelper.detectClonerViolation(app)
-                    )
+        var isUnlocked by remember { mutableStateOf<Boolean?>(null) }
+
+        LaunchedEffect(Unit) {
+            while (isActive) {
+                val allowed = withContext(Dispatchers.IO) {
+                    TelegramBridgeClient.isAccessUnlocked(this@TelegramActivity)
                 }
+                isUnlocked = allowed
+                if (!allowed) {
+                    switchBackToMainBrowser()
+                    finish()
+                    break
+                }
+                delay(2_000L)
             }
-        )
-        val gateState by accessViewModel.gateState.collectAsStateWithLifecycle()
-        when (gateState) {
-            is AccessGateState.Unlocked -> content()
-            AccessGateState.Verifying -> {
+        }
+
+        when (isUnlocked) {
+            true -> content()
+            null -> {
                 Box(
-                    modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.background),
                     contentAlignment = Alignment.Center
                 ) {
                     androidx.compose.material3.CircularProgressIndicator(color = BlastEmeraldBright)
                 }
             }
-            else -> {
-                LaunchedEffect(gateState) {
-                    switchBackToMainBrowser()
-                    finish()
-                }
+            false -> {
                 Box(
-                    modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.background),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(

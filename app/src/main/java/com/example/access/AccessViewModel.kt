@@ -119,8 +119,10 @@ class AccessViewModel(
                     val rootError = firestoreError ?: error
                     Log.w(TAG, "User stream error", rootError)
                     if (serverNowAnchorSec == null) {
-                        _gateState.value = AccessGateState.Error(
-                            rootError.message ?: "Failed to verify account access."
+                        updateGateState(
+                            AccessGateState.Error(
+                                rootError.message ?: "Failed to verify account access."
+                            )
                         )
                     }
                 }
@@ -133,16 +135,25 @@ class AccessViewModel(
         }
     }
 
+    private fun updateGateState(newState: AccessGateState) {
+        _gateState.value = newState
+        if (newState is AccessGateState.Unlocked) {
+            MainProcessAccessState.markUnlocked(newState)
+        } else {
+            MainProcessAccessState.clear()
+        }
+    }
+
     fun syncWithServer(forceLockOnFailure: Boolean = true) {
         if (!isAdmin && clonerViolation != null) {
-            _gateState.value = AccessGateState.ClonerDetected(clonerViolation)
+            updateGateState(AccessGateState.ClonerDetected(clonerViolation))
             stopBackgroundLoops()
             return
         }
 
         viewModelScope.launch {
             if (forceLockOnFailure && serverNowAnchorSec == null) {
-                _gateState.value = AccessGateState.Verifying
+                updateGateState(AccessGateState.Verifying)
             }
             val result = repository.ensureUserProfileAndSyncServerClock(deviceFingerprint)
             result.onSuccess { sync ->
@@ -158,15 +169,19 @@ class AccessViewModel(
                 val isPermissionDenied = root is FirebaseFirestoreException &&
                     root.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
                 if (isPermissionDenied) {
-                    _gateState.value = AccessGateState.Error(
-                        root.message ?: "Access denied by security rules."
+                    updateGateState(
+                        AccessGateState.Error(
+                            root.message ?: "Access denied by security rules."
+                        )
                     )
                     stopBackgroundLoops()
                 } else if (serverNowAnchorSec == null || (forceLockOnFailure && consecutiveSyncFailures >= 2) || consecutiveSyncFailures >= 3) {
                     serverNowAnchorSec = null
                     elapsedAnchorSec = null
-                    _gateState.value = AccessGateState.NetworkVerificationRequired(
-                        "Internet connection is required to verify server time and license validity."
+                    updateGateState(
+                        AccessGateState.NetworkVerificationRequired(
+                            "Internet connection is required to verify server time and license validity."
+                        )
                     )
                     stopBackgroundLoops()
                 }
@@ -184,7 +199,7 @@ class AccessViewModel(
 
     private fun evaluateGateState() {
         if (!isAdmin && clonerViolation != null) {
-            _gateState.value = AccessGateState.ClonerDetected(clonerViolation)
+            updateGateState(AccessGateState.ClonerDetected(clonerViolation))
             stopBackgroundLoops()
             return
         }
@@ -193,35 +208,41 @@ class AccessViewModel(
         val email = record.email.ifBlank { auth.currentUser?.email.orEmpty() }
 
         if (record.blocked && !isAdmin) {
-            _gateState.value = AccessGateState.Blocked(
-                email = email,
-                reason = record.blockedReason.ifBlank { "Your access has been blocked by the administrator." }
+            updateGateState(
+                AccessGateState.Blocked(
+                    email = email,
+                    reason = record.blockedReason.ifBlank { "Your access has been blocked by the administrator." }
+                )
             )
             return
         }
 
         if (isAdmin) {
-            _gateState.value = AccessGateState.Unlocked(
-                email = email,
-                isAdmin = true,
-                activeKey = "ADMIN-MASTER",
-                durationDays = 0,
-                remainingSeconds = Long.MAX_VALUE,
-                expiresAtServerSeconds = Long.MAX_VALUE
+            updateGateState(
+                AccessGateState.Unlocked(
+                    email = email,
+                    isAdmin = true,
+                    activeKey = "ADMIN-MASTER",
+                    durationDays = 0,
+                    remainingSeconds = Long.MAX_VALUE,
+                    expiresAtServerSeconds = Long.MAX_VALUE
+                )
             )
             return
         }
 
         val serverNow = currentServerTimeSeconds()
         if (serverNow == null) {
-            _gateState.value = AccessGateState.Verifying
+            updateGateState(AccessGateState.Verifying)
             return
         }
 
         if (record.deviceId.isNotBlank() && record.deviceId != deviceFingerprint) {
-            _gateState.value = AccessGateState.DeviceMismatch(
-                email = email,
-                boundDeviceHint = record.deviceId.take(10)
+            updateGateState(
+                AccessGateState.DeviceMismatch(
+                    email = email,
+                    boundDeviceHint = record.deviceId.take(10)
+                )
             )
             return
         }
@@ -229,10 +250,12 @@ class AccessViewModel(
         val durationDays = record.licenseDurationDays.toInt()
         val activatedAt = record.licenseActivatedAt
         if (durationDays !in listOf(1, 7, 30) || activatedAt == null || record.activeLicenseKey.isBlank()) {
-            _gateState.value = AccessGateState.NeedsLicenseKey(
-                email = email,
-                expiredKey = null,
-                wasExpired = false
+            updateGateState(
+                AccessGateState.NeedsLicenseKey(
+                    email = email,
+                    expiredKey = null,
+                    wasExpired = false
+                )
             )
             return
         }
@@ -240,19 +263,23 @@ class AccessViewModel(
         val expiresAtSec = activatedAt.seconds + durationDays.toLong() * SECONDS_PER_DAY
         val remaining = expiresAtSec - serverNow
         if (remaining <= 0L) {
-            _gateState.value = AccessGateState.NeedsLicenseKey(
-                email = email,
-                expiredKey = record.activeLicenseKey,
-                wasExpired = true
+            updateGateState(
+                AccessGateState.NeedsLicenseKey(
+                    email = email,
+                    expiredKey = record.activeLicenseKey,
+                    wasExpired = true
+                )
             )
         } else {
-            _gateState.value = AccessGateState.Unlocked(
-                email = email,
-                isAdmin = false,
-                activeKey = record.activeLicenseKey,
-                durationDays = durationDays,
-                remainingSeconds = remaining,
-                expiresAtServerSeconds = expiresAtSec
+            updateGateState(
+                AccessGateState.Unlocked(
+                    email = email,
+                    isAdmin = false,
+                    activeKey = record.activeLicenseKey,
+                    durationDays = durationDays,
+                    remainingSeconds = remaining,
+                    expiresAtServerSeconds = expiresAtSec
+                )
             )
         }
     }
@@ -287,7 +314,7 @@ class AccessViewModel(
 
     fun redeemLicenseKey(rawKey: String) {
         if (!isAdmin && clonerViolation != null) {
-            _gateState.value = AccessGateState.ClonerDetected(clonerViolation)
+            updateGateState(AccessGateState.ClonerDetected(clonerViolation))
             return
         }
         viewModelScope.launch {
@@ -389,6 +416,7 @@ class AccessViewModel(
     override fun onCleared() {
         super.onCleared()
         stopBackgroundLoops()
+        MainProcessAccessState.clear()
     }
 
     private companion object {

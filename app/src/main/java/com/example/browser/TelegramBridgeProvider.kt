@@ -20,6 +20,11 @@ class TelegramBridgeProvider : ContentProvider() {
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
         val ctx = context ?: return Bundle()
+        if (method == METHOD_CHECK_ACCESS) {
+            return Bundle().apply {
+                putBoolean(EXTRA_ACCESS_UNLOCKED, com.example.access.MainProcessAccessState.isCurrentlyUnlocked())
+            }
+        }
         TelegramAutomationBus.ensureInitialized(ctx)
 
         val state = when (method) {
@@ -113,6 +118,8 @@ class TelegramBridgeProvider : ContentProvider() {
 
         const val EXTRA_BLOCKED_OTPS = "blocked_otps"
         const val EXTRA_X_PASSWORD = "x_password"
+        const val METHOD_CHECK_ACCESS = "check_access"
+        const val EXTRA_ACCESS_UNLOCKED = "access_unlocked"
 
         fun authorityUri(context: Context): Uri =
             Uri.parse("content://${context.packageName}.telegrambridge")
@@ -201,6 +208,18 @@ object TelegramBridgeClient {
             )
             result.toBridgeState()
         }.getOrDefault(AutomationBridgeState())
+    }
+
+    fun isAccessUnlocked(context: Context): Boolean {
+        return runCatching {
+            val result = context.contentResolver.call(
+                TelegramBridgeProvider.authorityUri(context),
+                TelegramBridgeProvider.METHOD_CHECK_ACCESS,
+                null,
+                null
+            )
+            result?.getBoolean(TelegramBridgeProvider.EXTRA_ACCESS_UNLOCKED, false) == true
+        }.getOrDefault(false)
     }
 
     fun getState(context: Context): AutomationBridgeState =

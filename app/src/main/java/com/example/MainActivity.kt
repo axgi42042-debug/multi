@@ -12,6 +12,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -33,6 +34,7 @@ import com.example.access.AccessRepository
 import com.example.access.AccessViewModel
 import com.example.access.DeviceSecurityHelper
 import com.example.access.GoogleAuthHelper
+import com.example.access.MainProcessAccessState
 import com.example.ui.components.AdminControlDialog
 import com.example.ui.components.AuthenticatedLockGateScreen
 import com.example.ui.components.BlastBrowserScreen
@@ -164,6 +166,9 @@ private fun AppAccessRoot(
 
     val user = currentUser
     if (user == null) {
+        LaunchedEffect(Unit) {
+            MainProcessAccessState.clear()
+        }
         UnauthenticatedGateScreen(
             onAuthSuccess = { currentUser = Firebase.auth.currentUser }
         )
@@ -227,6 +232,15 @@ private fun AuthenticatedAppShell(
     val activationInProgress by accessViewModel.activationInProgress.collectAsStateWithLifecycle()
     val actionMessage by accessViewModel.actionMessage.collectAsStateWithLifecycle()
     var showAdminControl by remember { mutableStateOf(false) }
+
+    LaunchedEffect(gateState) {
+        val current = gateState
+        if (current is AccessGateState.Unlocked) {
+            MainProcessAccessState.markUnlocked(current)
+        } else {
+            MainProcessAccessState.clear()
+        }
+    }
 
     val performSignOut: () -> Unit = {
         showAdminControl = false
