@@ -1180,19 +1180,30 @@ object PrivacyFingerprintShield {
                 const geoWatches = new Map();
                 let geoWatchSeq = 1;
 
-                const markNative = function(fn, fnName, expectedLen) {
+                const markNative = function(fn, fnName, expectedLen, isCtor) {
                   if (typeof fn === 'function') {
-                    nativeFnStrings.set(fn, 'function ' + (fnName || '') + '() { [native code] }');
+                    let out = fn;
+                    const preserveCtor = !!isCtor || (fn.prototype && fn.prototype.constructor !== fn);
+                    if (!preserveCtor && Object.prototype.hasOwnProperty.call(fn, 'prototype')) {
+                      const mHolder = {
+                        nativeFn() { return fn.apply(this, arguments); }
+                      };
+                      out = mHolder.nativeFn;
+                    }
+                    nativeFnStrings.set(out, 'function ' + (fnName || '') + '() { [native code] }');
                     if (fnName) {
+                      try { Object.defineProperty(out, 'name', { value: fnName, configurable: true }); } catch (_) {}
+                      if (out !== fn) {
+                        try { Object.defineProperty(fn, 'name', { value: fnName, configurable: true }); } catch (_) {}
+                      }
+                    }
+                    const finalLen = (typeof expectedLen === 'number') ? expectedLen : fn.length;
+                    if (typeof finalLen === 'number') {
                       try {
-                        Object.defineProperty(fn, 'name', { value: fnName, configurable: true });
+                        Object.defineProperty(out, 'length', { value: finalLen, configurable: true });
                       } catch (_) {}
                     }
-                    if (typeof expectedLen === 'number') {
-                      try {
-                        Object.defineProperty(fn, 'length', { value: expectedLen, configurable: true });
-                      } catch (_) {}
-                    }
+                    return out;
                   }
                   return fn;
                 };
@@ -1313,10 +1324,10 @@ object PrivacyFingerprintShield {
                         }
                         return origFnToString.apply(this, arguments);
                       };
-                      markNative(wrappedToString, 'toString');
+                      const finalToString = markNative(wrappedToString, 'toString', 0);
                       try {
                         Object.defineProperty(WinFnProto, 'toString', {
-                          value: wrappedToString,
+                          value: finalToString,
                           writable: true,
                           configurable: true
                         });
@@ -1330,7 +1341,11 @@ object PrivacyFingerprintShield {
                         const isEnum = origDesc ? !!origDesc.enumerable : (obj !== win);
                         const protoOwnerCtor = (win.Navigator && obj === win.Navigator.prototype)
                           ? win.Navigator
-                          : ((win.Screen && obj === win.Screen.prototype) ? win.Screen : null);
+                          : ((win.Screen && obj === win.Screen.prototype)
+                              ? win.Screen
+                              : ((win.VisualViewport && obj === win.VisualViewport.prototype)
+                                  ? win.VisualViewport
+                                  : ((win.Performance && obj === win.Performance.prototype) ? win.Performance : null)));
                         const wrappedGetter = protoOwnerCtor
                           ? function() {
                               if (this === obj || !(this instanceof protoOwnerCtor)) {
@@ -1431,6 +1446,7 @@ object PrivacyFingerprintShield {
                           const batDesc = Object.getOwnPropertyDescriptor(navProto, 'getBattery');
                           Object.defineProperty(navProto, 'getBattery', {
                             value: fakeBattery,
+                            writable: true,
                             enumerable: batDesc ? !!batDesc.enumerable : true,
                             configurable: true
                           });
@@ -1533,7 +1549,7 @@ object PrivacyFingerprintShield {
                       if ('serviceWorker' in navProto || (win.navigator && 'serviceWorker' in win.navigator)) {
                         const P = win.Promise || Promise;
                         const DomEx = win.DOMException || Error;
-                        const swStub = {
+                        const swStub = attachProtoAndTag({
                           controller: null,
                           ready: new P(function() {}),
                           oncontrollerchange: null,
@@ -1548,7 +1564,7 @@ object PrivacyFingerprintShield {
                           addEventListener: markNative(function() {}, 'addEventListener'),
                           removeEventListener: markNative(function() {}, 'removeEventListener'),
                           dispatchEvent: markNative(function() { return true; }, 'dispatchEvent')
-                        };
+                        }, typeof win.ServiceWorkerContainer !== 'undefined' ? win.ServiceWorkerContainer.prototype : null, 'ServiceWorkerContainer');
                         def(navProto, 'serviceWorker', () => swStub);
                       }
                     }
@@ -2015,10 +2031,12 @@ object PrivacyFingerprintShield {
                           if (typeof OrigDateTimeFormat.supportedLocalesOf === 'function') {
                             WrappedDateTimeFormat.supportedLocalesOf = markNative(
                               OrigDateTimeFormat.supportedLocalesOf.bind(OrigDateTimeFormat),
-                              'supportedLocalesOf'
+                              'supportedLocalesOf',
+                              1
                             );
                           }
-                          markNative(WrappedDateTimeFormat, 'DateTimeFormat', 0);
+                          markNative(WrappedDateTimeFormat, 'DateTimeFormat', 0, true);
+                          try { Object.defineProperty(OrigDateTimeFormat.prototype, 'constructor', { value: WrappedDateTimeFormat, writable: true, enumerable: false, configurable: true }); } catch (_) {}
                           try {
                             Object.defineProperty(WinIntl, 'DateTimeFormat', {
                               value: WrappedDateTimeFormat,
@@ -2345,9 +2363,10 @@ object PrivacyFingerprintShield {
                           WrappedDate.now = OrigDate.now;
                           WrappedDate.parse = markNative(function(str) {
                             return parseSpoofedDateStr(str);
-                          }, 'parse');
+                          }, 'parse', 1);
                           WrappedDate.UTC = OrigDate.UTC;
-                          markNative(WrappedDate, 'Date');
+                          markNative(WrappedDate, 'Date', 7, true);
+                          try { Object.defineProperty(OrigDate.prototype, 'constructor', { value: WrappedDate, writable: true, enumerable: false, configurable: true }); } catch (_) {}
                           try {
                             Object.defineProperty(win, 'Date', {
                               value: WrappedDate,
@@ -2390,7 +2409,7 @@ object PrivacyFingerprintShield {
                         try {
                           const mdProto = Object.getPrototypeOf(md);
                           if (mdProto && 'getSupportedConstraints' in mdProto) {
-                            Object.defineProperty(mdProto, 'getSupportedConstraints', { value: fnSupported, configurable: true });
+                            Object.defineProperty(mdProto, 'getSupportedConstraints', { value: fnSupported, writable: true, enumerable: true, configurable: true });
                           }
                         } catch (_) {}
                         md.getSupportedConstraints = fnSupported;
@@ -2588,7 +2607,7 @@ object PrivacyFingerprintShield {
                         return P.resolve(virtualAccess);
                       }, 'requestMediaKeySystemAccess');
                       try {
-                        Object.defineProperty(navProto, 'requestMediaKeySystemAccess', { value: wrappedReqEme, enumerable: true, configurable: true });
+                        Object.defineProperty(navProto, 'requestMediaKeySystemAccess', { value: wrappedReqEme, writable: true, enumerable: true, configurable: true });
                       } catch (_) {
                         try { win.navigator.requestMediaKeySystemAccess = wrappedReqEme; } catch (__) {}
                       }
@@ -3025,12 +3044,13 @@ object PrivacyFingerprintShield {
                           throw new DomEx('Local WebSocket access blocked', 'SecurityError');
                         }
                         return protocols !== undefined ? new OrigWs(url, protocols) : new OrigWs(url);
-                      }, 'WebSocket', 1);
+                      }, 'WebSocket', 1, true);
                       WrappedWs.prototype = OrigWs.prototype;
                       WrappedWs.CONNECTING = OrigWs.CONNECTING;
                       WrappedWs.OPEN = OrigWs.OPEN;
                       WrappedWs.CLOSING = OrigWs.CLOSING;
                       WrappedWs.CLOSED = OrigWs.CLOSED;
+                      try { Object.defineProperty(OrigWs.prototype, 'constructor', { value: WrappedWs, writable: true, enumerable: false, configurable: true }); } catch (_) {}
                       try { Object.defineProperty(win, 'WebSocket', { value: WrappedWs, writable: true, configurable: true }); } catch (_) {}
                     }
                     if (typeof win.EventSource === 'function') {
@@ -3041,8 +3061,9 @@ object PrivacyFingerprintShield {
                           throw new DomEx('Local EventSource access blocked', 'SecurityError');
                         }
                         return cfg !== undefined ? new OrigEs(url, cfg) : new OrigEs(url);
-                      }, 'EventSource', 1);
+                      }, 'EventSource', 1, true);
                       WrappedEs.prototype = OrigEs.prototype;
+                      try { Object.defineProperty(OrigEs.prototype, 'constructor', { value: WrappedEs, writable: true, enumerable: false, configurable: true }); } catch (_) {}
                       try { Object.defineProperty(win, 'EventSource', { value: WrappedEs, writable: true, configurable: true }); } catch (_) {}
                     }
                     if (win.navigator && typeof win.navigator.sendBeacon === 'function') {
@@ -3064,7 +3085,7 @@ object PrivacyFingerprintShield {
                         const getVoicesFn = markNative(function() { return fakeVoices; }, 'getVoices', 0);
                         const ssProto = Object.getPrototypeOf(ss);
                         if (ssProto && 'getVoices' in ssProto) {
-                          Object.defineProperty(ssProto, 'getVoices', { value: getVoicesFn, configurable: true });
+                          Object.defineProperty(ssProto, 'getVoices', { value: getVoicesFn, writable: true, enumerable: true, configurable: true });
                         } else {
                           ss.getVoices = getVoicesFn;
                         }
@@ -3300,9 +3321,10 @@ object PrivacyFingerprintShield {
                               addEventListener: markNative(function() {}, 'addEventListener'),
                               removeEventListener: markNative(function() {}, 'removeEventListener')
                             });
-                          }, sensorName);
+                          }, sensorName, 0, true);
                           Object.defineProperty(win, sensorName, {
                             value: VirtualSensor,
+                            writable: true,
                             configurable: true
                           });
                         } catch (_) {}
@@ -3390,19 +3412,19 @@ $motionSensorScript
                             configurable: true
                           });
                           Object.defineProperty(pc, 'iceGatheringState', {
-                            get: markNative(function() { return virtualIceState; }, 'get iceGatheringState'),
+                            get: markNative(function() { return virtualIceState; }, 'get iceGatheringState', 0),
                             configurable: true
                           });
                           Object.defineProperty(pc, 'localDescription', {
-                            get: markNative(function() { return virtualLocalDesc; }, 'get localDescription'),
+                            get: markNative(function() { return virtualLocalDesc; }, 'get localDescription', 0),
                             configurable: true
                           });
                           Object.defineProperty(pc, 'currentLocalDescription', {
-                            get: markNative(function() { return virtualLocalDesc; }, 'get currentLocalDescription'),
+                            get: markNative(function() { return virtualLocalDesc; }, 'get currentLocalDescription', 0),
                             configurable: true
                           });
                           Object.defineProperty(pc, 'pendingLocalDescription', {
-                            get: markNative(function() { return null; }, 'get pendingLocalDescription'),
+                            get: markNative(function() { return null; }, 'get pendingLocalDescription', 0),
                             configurable: true
                           });
                         } catch (_) {}
@@ -3465,8 +3487,9 @@ $motionSensorScript
                           return P.resolve();
                         }, 'setLocalDescription');
                         return pc;
-                      }, ctorName);
+                      }, ctorName, 0, true);
                       WrappedRtc.prototype = OrigRtc.prototype;
+                      try { Object.defineProperty(OrigRtc.prototype, 'constructor', { value: WrappedRtc, writable: true, enumerable: false, configurable: true }); } catch (_) {}
                       win[ctorName] = WrappedRtc;
                     };
                     installVirtualWebRtc('RTCPeerConnection');

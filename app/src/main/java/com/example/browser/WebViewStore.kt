@@ -906,7 +906,7 @@ class WebViewStore(private val appContext: Context) {
                 runCatching {
                     val swSettings = ServiceWorkerControllerCompat.getInstance().serviceWorkerWebSettings
                     if (WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_BLOCK_NETWORK_LOADS)) {
-                        swSettings.blockNetworkLoads = privacyShieldEnabled
+                        swSettings.blockNetworkLoads = false
                     }
                     if (WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_CONTENT_ACCESS)) {
                         swSettings.allowContentAccess = false

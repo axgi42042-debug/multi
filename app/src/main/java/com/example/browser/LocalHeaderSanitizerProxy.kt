@@ -357,7 +357,7 @@ class LocalHeaderSanitizerProxy(
                 val respLen = cleanRespHeaders.firstOrNull {
                     it.first.equals("Content-Length", ignoreCase = true)
                 }?.second?.toLongOrNull() ?: -1L
-                val noBody = method == "HEAD" || statusCode == 204 || statusCode == 304
+                val noBody = method == "HEAD" || statusCode == 204 || statusCode == 205 || statusCode == 304
                 if (connHdr.contains("close", ignoreCase = true) ||
                     (!noBody && !respChunked && respLen < 0L) ||
                     hasCrossBrowserMismatch(initialProfile.browserId, activeProfile.browserId)

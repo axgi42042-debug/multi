@@ -661,4 +661,42 @@ class BrowserCatalogTest {
         )
         assertEquals("", com.example.browser.UtlsEngineManager.buildUpstreamProxyUrl("", 8080))
     }
+
+    @Test
+    fun `anti-tamper wrappers strip non-constructor prototypes, preserve prototype constructors, and patch prototypes without own-property leaks`() {
+        val s26u = PhoneCatalog.profiles.first { it.deviceName == "Samsung Galaxy S26 Ultra" }
+        val yandexPreset = BrowserCatalog.findById("yandex_android") ?: BrowserCatalog.findById("chrome_android")!!
+        val built = BrowserCatalog.buildIdentityForPhoneAndPreset(s26u, yandexPreset)
+        val script = PrivacyFingerprintShield.buildDocumentStartScript(
+            userAgentString = built.userAgentString,
+            identitySeed = 424242L,
+            timezoneId = "Asia/Dhaka",
+            profileLabel = built.profileLabel,
+            phoneProfileId = s26u.id
+        )
+
+        // Non-constructor functions use concise method wrapper so 'prototype' is absent and new throws TypeError
+        assertTrue(script.contains("nativeFn() { return fn.apply(this, arguments); }"))
+        // Wrapped constructors keep Orig*.prototype.constructor pointing to Wrapped*
+        assertTrue(script.contains("Object.defineProperty(OrigDate.prototype, 'constructor', { value: WrappedDate"))
+        assertTrue(script.contains("Object.defineProperty(OrigBlob.prototype, 'constructor', { value: WrappedBlob"))
+        assertTrue(script.contains("Object.defineProperty(OrigWorker.prototype, 'constructor', { value: WrappedWorker"))
+        // performance.now and EventTarget listeners patch prototypes instead of leaking own properties on instance/window
+        assertTrue(script.contains("Object.defineProperty(perfProto, 'now'"))
+        assertTrue(script.contains("etProto.addEventListener = markNative"))
+        assertTrue(!script.contains("win.performance.now = markNative"))
+
+        val spec = PrivacyFingerprintShield.parseUaProfile(built.userAgentString, 424242L, built.profileLabel, s26u.id)
+        val workerScript = com.example.browser.AdvancedAntiDetectShield.buildWorkerPreambleScript(
+            spec = spec,
+            identitySeed = 424242L,
+            timezoneId = "Asia/Dhaka",
+            tzOffsetMin = -360,
+            targetLocale = "en-US"
+        )
+        assertTrue(workerScript.contains("nativeFn() { return fn.apply(this, arguments); }"))
+        assertTrue(workerScript.contains("workerSelf.WorkerNavigator"))
+        assertTrue(workerScript.contains("Object.defineProperty(wPerfProto, 'now'"))
+        assertTrue(!workerScript.contains("workerSelf.performance.now = wMarkNative"))
+    }
 }

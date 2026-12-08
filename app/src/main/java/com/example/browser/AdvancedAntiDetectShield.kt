@@ -161,26 +161,39 @@ object AdvancedAntiDetectShield {
                     return u;
                   }
                 };
-                if (typeof workerSelf.importScripts === 'function') {
-                  const origImportScripts = workerSelf.importScripts;
-                  workerSelf.importScripts = function() {
-                    const resolved = Array.prototype.map.call(arguments, wResolveRelative);
-                    return origImportScripts.apply(this, resolved);
-                  };
-                }
                 const wNativeMap = new WeakMap();
-                const wMarkNative = function(fn, fnName, expectedLen) {
+                const wMarkNative = function(fn, fnName, expectedLen, isCtor) {
                   if (typeof fn === 'function') {
-                    wNativeMap.set(fn, 'function ' + (fnName || '') + '() { [native code] }');
+                    let out = fn;
+                    const preserveCtor = !!isCtor || (fn.prototype && fn.prototype.constructor !== fn);
+                    if (!preserveCtor && Object.prototype.hasOwnProperty.call(fn, 'prototype')) {
+                      const mHolder = {
+                        nativeFn() { return fn.apply(this, arguments); }
+                      };
+                      out = mHolder.nativeFn;
+                    }
+                    wNativeMap.set(out, 'function ' + (fnName || '') + '() { [native code] }');
                     if (fnName) {
-                      try { Object.defineProperty(fn, 'name', { value: fnName, configurable: true }); } catch (_) {}
+                      try { Object.defineProperty(out, 'name', { value: fnName, configurable: true }); } catch (_) {}
+                      if (out !== fn) {
+                        try { Object.defineProperty(fn, 'name', { value: fnName, configurable: true }); } catch (_) {}
+                      }
                     }
-                    if (typeof expectedLen === 'number') {
-                      try { Object.defineProperty(fn, 'length', { value: expectedLen, configurable: true }); } catch (_) {}
+                    const finalLen = (typeof expectedLen === 'number') ? expectedLen : fn.length;
+                    if (typeof finalLen === 'number') {
+                      try { Object.defineProperty(out, 'length', { value: finalLen, configurable: true }); } catch (_) {}
                     }
+                    return out;
                   }
                   return fn;
                 };
+                if (typeof workerSelf.importScripts === 'function') {
+                  const origImportScripts = workerSelf.importScripts;
+                  workerSelf.importScripts = wMarkNative(function() {
+                    const resolved = Array.prototype.map.call(arguments, wResolveRelative);
+                    return origImportScripts.apply(this, resolved);
+                  }, 'importScripts', 0);
+                }
                 const wAttachProtoAndTag = function(obj, nativeProto, tagName) {
                   if (!obj || typeof obj !== 'object') return obj;
                   try {
@@ -251,8 +264,13 @@ object AdvancedAntiDetectShield {
                       throw new workerSelf.DOMException('WebSocket local host blocked', 'SecurityError');
                     }
                     return arguments.length > 1 ? new OrigWWS(url, protocols) : new OrigWWS(url);
-                  }, 'WebSocket', 1);
+                  }, 'WebSocket', 1, true);
                   WrappedWWS.prototype = OrigWWS.prototype;
+                  WrappedWWS.CONNECTING = OrigWWS.CONNECTING;
+                  WrappedWWS.OPEN = OrigWWS.OPEN;
+                  WrappedWWS.CLOSING = OrigWWS.CLOSING;
+                  WrappedWWS.CLOSED = OrigWWS.CLOSED;
+                  try { Object.defineProperty(OrigWWS.prototype, 'constructor', { value: WrappedWWS, writable: true, enumerable: false, configurable: true }); } catch (_) {}
                   try { Object.defineProperty(workerSelf, 'WebSocket', { value: WrappedWWS, writable: true, configurable: true }); } catch (_) {}
                 }
                 if (typeof workerSelf.EventSource === 'function') {
@@ -262,8 +280,9 @@ object AdvancedAntiDetectShield {
                       throw new workerSelf.DOMException('EventSource local host blocked', 'SecurityError');
                     }
                     return arguments.length > 1 ? new OrigWES(url, opts) : new OrigWES(url);
-                  }, 'EventSource', 1);
+                  }, 'EventSource', 1, true);
                   WrappedWES.prototype = OrigWES.prototype;
+                  try { Object.defineProperty(OrigWES.prototype, 'constructor', { value: WrappedWES, writable: true, enumerable: false, configurable: true }); } catch (_) {}
                   try { Object.defineProperty(workerSelf, 'EventSource', { value: WrappedWES, writable: true, configurable: true }); } catch (_) {}
                 }
                 if (workerSelf.Function && workerSelf.Function.prototype && workerSelf.Function.prototype.toString) {
@@ -273,7 +292,7 @@ object AdvancedAntiDetectShield {
                       return wNativeMap.get(this);
                     }
                     return origWToStr.apply(this, arguments);
-                  }, 'toString');
+                  }, 'toString', 0);
                   try {
                     Object.defineProperty(workerSelf.Function.prototype, 'toString', {
                       value: wrappedWToStr,
@@ -288,8 +307,19 @@ object AdvancedAntiDetectShield {
                     if (!obj) return;
                     const d = Object.getOwnPropertyDescriptor(obj, prop);
                     const isEnum = d ? !!d.enumerable : true;
+                    const protoOwnerCtor = (workerSelf.WorkerNavigator && obj === workerSelf.WorkerNavigator.prototype)
+                      ? workerSelf.WorkerNavigator
+                      : ((workerSelf.Performance && obj === workerSelf.Performance.prototype) ? workerSelf.Performance : null);
+                    const wrappedGetter = protoOwnerCtor
+                      ? function() {
+                          if (this === obj || !(this instanceof protoOwnerCtor)) {
+                            throw new (workerSelf.TypeError || TypeError)('Illegal invocation');
+                          }
+                          return getter.call(this);
+                        }
+                      : getter;
                     Object.defineProperty(obj, prop, {
-                      get: wMarkNative(getter, 'get ' + prop),
+                      get: wMarkNative(wrappedGetter, 'get ' + prop, 0),
                       enumerable: isEnum,
                       configurable: true
                     });
@@ -434,7 +464,8 @@ object AdvancedAntiDetectShield {
                     if (typeof OrigWDTF.supportedLocalesOf === 'function') {
                       WrappedWDTF.supportedLocalesOf = wMarkNative(OrigWDTF.supportedLocalesOf.bind(OrigWDTF), 'supportedLocalesOf', 1);
                     }
-                    wMarkNative(WrappedWDTF, 'DateTimeFormat', 0);
+                    wMarkNative(WrappedWDTF, 'DateTimeFormat', 0, true);
+                    try { Object.defineProperty(OrigWDTF.prototype, 'constructor', { value: WrappedWDTF, writable: true, enumerable: false, configurable: true }); } catch (_) {}
                     try { Object.defineProperty(WIntl, 'DateTimeFormat', { value: WrappedWDTF, writable: true, configurable: true }); } catch (_) {}
                   }
                   ['NumberFormat', 'Collator', 'RelativeTimeFormat', 'PluralRules', 'ListFormat', 'DisplayNames', 'Segmenter', 'DurationFormat'].forEach(function(cname) {
@@ -449,6 +480,7 @@ object AdvancedAntiDetectShield {
                       WrappedC.supportedLocalesOf = wMarkNative(OrigC.supportedLocalesOf.bind(OrigC), 'supportedLocalesOf', 1);
                     }
                     wMarkNative(WrappedC, cname, 0);
+                    try { Object.defineProperty(OrigC.prototype, 'constructor', { value: WrappedC, writable: true, enumerable: false, configurable: true }); } catch (_) {}
                     try { Object.defineProperty(WIntl, cname, { value: WrappedC, writable: true, configurable: true }); } catch (_) {}
                   });
                 }
@@ -502,17 +534,32 @@ object AdvancedAntiDetectShield {
                   }, 'getTimezoneOffset');
                 }
                 if (workerSelf.performance && typeof workerSelf.performance.now === 'function') {
-                  const origWPerfNow = workerSelf.performance.now.bind(workerSelf.performance);
+                  const wPerfProto = (workerSelf.Performance && workerSelf.Performance.prototype)
+                    ? workerSelf.Performance.prototype
+                    : Object.getPrototypeOf(workerSelf.performance);
+                  const origWPerfNow = (wPerfProto && typeof wPerfProto.now === 'function')
+                    ? wPerfProto.now
+                    : workerSelf.performance.now.bind(workerSelf.performance);
                   const wPerfGran = $isAppleSafari ? 1.0 : 10.0;
-                  workerSelf.performance.now = wMarkNative(function() {
-                    return Math.floor(origWPerfNow() * wPerfGran) / wPerfGran;
-                  }, 'now');
+                  const patchedWPerfNow = wMarkNative(function() {
+                    return Math.floor(origWPerfNow.call(this) * wPerfGran) / wPerfGran;
+                  }, 'now', 0);
+                  if (wPerfProto && 'now' in wPerfProto) {
+                    try {
+                      Object.defineProperty(wPerfProto, 'now', { value: patchedWPerfNow, writable: true, enumerable: true, configurable: true });
+                    } catch (_) {
+                      workerSelf.performance.now = patchedWPerfNow;
+                    }
+                  } else {
+                    workerSelf.performance.now = patchedWPerfNow;
+                  }
                   const origWTimeOrigin = Number(workerSelf.performance.timeOrigin || 0);
                   if (origWTimeOrigin > 0) {
                     const coarsenedWOrigin = Math.floor(origWTimeOrigin * wPerfGran) / wPerfGran;
-                    wDef(workerSelf.performance, 'timeOrigin', () => coarsenedWOrigin);
-                    if (workerSelf.Performance && workerSelf.Performance.prototype) {
-                      wDef(workerSelf.Performance.prototype, 'timeOrigin', () => coarsenedWOrigin);
+                    if (wPerfProto && 'timeOrigin' in wPerfProto) {
+                      wDef(wPerfProto, 'timeOrigin', () => coarsenedWOrigin);
+                    } else {
+                      wDef(workerSelf.performance, 'timeOrigin', () => coarsenedWOrigin);
                     }
                   }
                 }
@@ -806,7 +853,7 @@ object AdvancedAntiDetectShield {
                       });
                     }, 'requestAdapter');
                     if (wGpuProto && 'requestAdapter' in wGpuProto) {
-                      Object.defineProperty(wGpuProto, 'requestAdapter', { value: wWrappedReqAdapter, configurable: true });
+                      Object.defineProperty(wGpuProto, 'requestAdapter', { value: wWrappedReqAdapter, writable: true, enumerable: true, configurable: true });
                     } else {
                       workerSelf.navigator.gpu.requestAdapter = wWrappedReqAdapter;
                     }
@@ -867,7 +914,8 @@ object AdvancedAntiDetectShield {
                 if (typeof OrigC.supportedLocalesOf === 'function') {
                   WrappedC.supportedLocalesOf = markNative(OrigC.supportedLocalesOf.bind(OrigC), 'supportedLocalesOf', 1);
                 }
-                markNative(WrappedC, cname, 0);
+                markNative(WrappedC, cname, 0, true);
+                try { Object.defineProperty(OrigC.prototype, 'constructor', { value: WrappedC, writable: true, enumerable: false, configurable: true }); } catch (_) {}
                 try {
                   Object.defineProperty(win.Intl, cname, {
                     value: WrappedC,
@@ -970,8 +1018,9 @@ object AdvancedAntiDetectShield {
                   }
                 } catch (_) {}
                 return instance;
-              }, 'Blob');
+              }, 'Blob', 0, true);
               WrappedBlob.prototype = OrigBlob.prototype;
+              try { Object.defineProperty(OrigBlob.prototype, 'constructor', { value: WrappedBlob, writable: true, enumerable: false, configurable: true }); } catch (_) {}
               try {
                 Object.defineProperty(win, 'Blob', { value: WrappedBlob, writable: true, configurable: true });
               } catch (_) {}
@@ -990,14 +1039,14 @@ object AdvancedAntiDetectShield {
                     }
                   } catch (_) {}
                   return url;
-                }, 'createObjectURL');
+                }, 'createObjectURL', 1);
 
                 if (typeof win.URL.revokeObjectURL === 'function') {
                   const origRevoke = win.URL.revokeObjectURL.bind(win.URL);
                   win.URL.revokeObjectURL = markNative(function(url) {
                     try { blobUrlSources.delete(url); } catch (_) {}
                     return origRevoke(url);
-                  }, 'revokeObjectURL');
+                  }, 'revokeObjectURL', 1);
                 }
               }
 
@@ -1007,7 +1056,7 @@ object AdvancedAntiDetectShield {
                   : String(scriptUrl || '');
                 if (urlStr.startsWith('blob:') && blobUrlSources.has(urlStr)) {
                   const entry = blobUrlSources.get(urlStr);
-                  const patchedBlob = new OrigBlob([workerShieldPreamble + '\n' + entry.code], { type: 'application/javascript' });
+                  const patchedBlob = new OrigBlob([workerShieldPreamble + '\n' + entry.code], { type: entry.type || 'application/javascript' });
                   return win.URL.createObjectURL(patchedBlob);
                 }
                 if (urlStr.startsWith('data:')) {
@@ -1016,7 +1065,8 @@ object AdvancedAntiDetectShield {
                     const meta = urlStr.slice(5, commaIdx).toLowerCase();
                     const payload = urlStr.slice(commaIdx + 1);
                     const rawCode = meta.indexOf(';base64') !== -1 ? win.atob(payload) : decodeURIComponent(payload);
-                    const patchedBlob = new OrigBlob([workerShieldPreamble + '\n' + rawCode], { type: 'application/javascript' });
+                    const mimePart = meta.split(';')[0] || 'application/javascript';
+                    const patchedBlob = new OrigBlob([workerShieldPreamble + '\n' + rawCode], { type: mimePart });
                     return win.URL.createObjectURL(patchedBlob);
                   }
                 }
@@ -1030,8 +1080,9 @@ object AdvancedAntiDetectShield {
                     return new OrigWorker(patchWorkerTarget(scriptUrl, options), options);
                   } catch (_) {}
                   return new OrigWorker(scriptUrl, options);
-                }, 'Worker');
+                }, 'Worker', 1, true);
                 WrappedWorker.prototype = OrigWorker.prototype;
+                try { Object.defineProperty(OrigWorker.prototype, 'constructor', { value: WrappedWorker, writable: true, enumerable: false, configurable: true }); } catch (_) {}
                 try {
                   Object.defineProperty(win, 'Worker', { value: WrappedWorker, writable: true, configurable: true });
                 } catch (_) {}
@@ -1044,8 +1095,9 @@ object AdvancedAntiDetectShield {
                     return new OrigSharedWorker(patchWorkerTarget(scriptUrl, options), options);
                   } catch (_) {}
                   return new OrigSharedWorker(scriptUrl, options);
-                }, 'SharedWorker');
+                }, 'SharedWorker', 1, true);
                 WrappedSharedWorker.prototype = OrigSharedWorker.prototype;
+                try { Object.defineProperty(OrigSharedWorker.prototype, 'constructor', { value: WrappedSharedWorker, writable: true, enumerable: false, configurable: true }); } catch (_) {}
                 try {
                   Object.defineProperty(win, 'SharedWorker', { value: WrappedSharedWorker, writable: true, configurable: true });
                 } catch (_) {}
@@ -1085,13 +1137,13 @@ object AdvancedAntiDetectShield {
                   const FakeNotif = markNative(function(title, opts) {
                     this.title = String(title || '');
                     this.body = (opts && opts.body) || '';
-                  }, 'Notification');
+                  }, 'Notification', 1, true);
                   FakeNotif.prototype.close = markNative(function() {}, 'close');
                   FakeNotif.prototype.addEventListener = markNative(function() {}, 'addEventListener');
                   FakeNotif.prototype.removeEventListener = markNative(function() {}, 'removeEventListener');
                   FakeNotif.prototype.dispatchEvent = markNative(function() { return true; }, 'dispatchEvent');
-                  Object.defineProperty(FakeNotif, 'permission', { get: markNative(() => 'default', 'get permission'), configurable: true });
-                  Object.defineProperty(FakeNotif, 'maxActions', { get: markNative(() => 2, 'get maxActions'), configurable: true });
+                  Object.defineProperty(FakeNotif, 'permission', { get: markNative(() => 'default', 'get permission', 0), configurable: true });
+                  Object.defineProperty(FakeNotif, 'maxActions', { get: markNative(() => 2, 'get maxActions', 0), configurable: true });
                   FakeNotif.requestPermission = markNative(function() { return (win.Promise || Promise).resolve('default'); }, 'requestPermission');
                   Object.defineProperty(win, 'Notification', { value: FakeNotif, writable: true, configurable: true });
                 }
@@ -1119,7 +1171,11 @@ object AdvancedAntiDetectShield {
                   }
                 };
                 attachProtoAndTag(memObj, null, 'MemoryInfo');
-                def(win.performance, 'memory', () => memObj);
+                if (win.Performance && win.Performance.prototype && 'memory' in win.Performance.prototype) {
+                  def(win.Performance.prototype, 'memory', () => memObj);
+                } else {
+                  def(win.performance, 'memory', () => memObj);
+                }
               } catch (_) {}
             }
 
@@ -1194,6 +1250,7 @@ object AdvancedAntiDetectShield {
                 if (win.Navigator && win.Navigator.prototype) {
                   Object.defineProperty(win.Navigator.prototype, 'getBattery', {
                     value: liveGetBattery,
+                    writable: true,
                     enumerable: true,
                     configurable: true
                   });
@@ -1217,17 +1274,32 @@ object AdvancedAntiDetectShield {
             // 6) WebGPU Adapter Hardware Masking, Engine Peripherals & Performance Timer Coarsening
             if (win.performance && typeof win.performance.now === 'function') {
               try {
-                const origPerfNow = win.performance.now.bind(win.performance);
+                const perfProto = (win.Performance && win.Performance.prototype)
+                  ? win.Performance.prototype
+                  : Object.getPrototypeOf(win.performance);
+                const origPerfNow = (perfProto && typeof perfProto.now === 'function')
+                  ? perfProto.now
+                  : win.performance.now.bind(win.performance);
                 const perfGran = $isAppleSafari ? 1.0 : 10.0;
-                win.performance.now = markNative(function() {
-                  return Math.floor(origPerfNow() * perfGran) / perfGran;
-                }, 'now');
+                const patchedPerfNow = markNative(function() {
+                  return Math.floor(origPerfNow.call(this) * perfGran) / perfGran;
+                }, 'now', 0);
+                if (perfProto && 'now' in perfProto) {
+                  try {
+                    Object.defineProperty(perfProto, 'now', { value: patchedPerfNow, writable: true, enumerable: true, configurable: true });
+                  } catch (_) {
+                    win.performance.now = patchedPerfNow;
+                  }
+                } else {
+                  win.performance.now = patchedPerfNow;
+                }
                 const origTimeOrigin = Number(win.performance.timeOrigin || 0);
                 if (origTimeOrigin > 0) {
                   const coarsenedOrigin = Math.floor(origTimeOrigin * perfGran) / perfGran;
-                  def(win.performance, 'timeOrigin', () => coarsenedOrigin);
-                  if (win.Performance && win.Performance.prototype) {
-                    def(win.Performance.prototype, 'timeOrigin', () => coarsenedOrigin);
+                  if (perfProto && 'timeOrigin' in perfProto) {
+                    def(perfProto, 'timeOrigin', () => coarsenedOrigin);
+                  } else {
+                    def(win.performance, 'timeOrigin', () => coarsenedOrigin);
                   }
                 }
               } catch (_) {}
@@ -1557,56 +1629,101 @@ object AdvancedAntiDetectShield {
               }
             };
 
-            const origWinAddEvt = win.addEventListener.bind(win);
-            const origWinRemEvt = win.removeEventListener ? win.removeEventListener.bind(win) : null;
-            win.addEventListener = markNative(function(type, listener, options) {
-              if (type === 'devicemotion') {
-                if ($isMobile && typeof listener === 'function') {
-                  motionListeners.add(listener);
-                  syncSensorPump();
+            const etProto = (win.EventTarget && win.EventTarget.prototype) ? win.EventTarget.prototype : null;
+            if (etProto && typeof etProto.addEventListener === 'function') {
+              const origEtAdd = etProto.addEventListener;
+              etProto.addEventListener = markNative(function(type, listener, options) {
+                if (this === win) {
+                  if (type === 'devicemotion') {
+                    if ($isMobile && typeof listener === 'function') {
+                      motionListeners.add(listener);
+                      syncSensorPump();
+                    }
+                    return;
+                  }
+                  if (type === 'deviceorientation') {
+                    if ($isMobile && typeof listener === 'function') {
+                      orientListeners.add(listener);
+                      syncSensorPump();
+                    }
+                    return;
+                  }
+                  if (type === 'deviceorientationabsolute') {
+                    if ($isMobile && typeof listener === 'function') {
+                      orientAbsListeners.add(listener);
+                      syncSensorPump();
+                    }
+                    return;
+                  }
                 }
-                return;
-              }
-              if (type === 'deviceorientation') {
-                if ($isMobile && typeof listener === 'function') {
-                  orientListeners.add(listener);
-                  syncSensorPump();
+                return origEtAdd.apply(this, arguments);
+              }, 'addEventListener', 2);
+            } else {
+              const origWinAddEvt = win.addEventListener;
+              win.addEventListener = markNative(function(type, listener, options) {
+                if (this === win) {
+                  if (type === 'devicemotion') {
+                    if ($isMobile && typeof listener === 'function') {
+                      motionListeners.add(listener);
+                      syncSensorPump();
+                    }
+                    return;
+                  }
+                  if (type === 'deviceorientation') {
+                    if ($isMobile && typeof listener === 'function') {
+                      orientListeners.add(listener);
+                      syncSensorPump();
+                    }
+                    return;
+                  }
+                  if (type === 'deviceorientationabsolute') {
+                    if ($isMobile && typeof listener === 'function') {
+                      orientAbsListeners.add(listener);
+                      syncSensorPump();
+                    }
+                    return;
+                  }
                 }
-                return;
-              }
-              if (type === 'deviceorientationabsolute') {
-                if ($isMobile && typeof listener === 'function') {
-                  orientAbsListeners.add(listener);
-                  syncSensorPump();
-                }
-                return;
-              }
-              return origWinAddEvt(type, listener, options);
-            }, 'addEventListener');
+                return origWinAddEvt.apply(this, arguments);
+              }, 'addEventListener', 2);
+            }
 
-            if (origWinRemEvt) {
+            if (etProto && typeof etProto.removeEventListener === 'function') {
+              const origEtRem = etProto.removeEventListener;
+              etProto.removeEventListener = markNative(function(type, listener, options) {
+                if (this === win) {
+                  if (type === 'devicemotion') { motionListeners.delete(listener); syncSensorPump(); return; }
+                  if (type === 'deviceorientation') { orientListeners.delete(listener); syncSensorPump(); return; }
+                  if (type === 'deviceorientationabsolute') { orientAbsListeners.delete(listener); syncSensorPump(); return; }
+                }
+                return origEtRem.apply(this, arguments);
+              }, 'removeEventListener', 2);
+            } else if (win.removeEventListener) {
+              const origWinRemEvt = win.removeEventListener;
               win.removeEventListener = markNative(function(type, listener, options) {
-                if (type === 'devicemotion') { motionListeners.delete(listener); syncSensorPump(); return; }
-                if (type === 'deviceorientation') { orientListeners.delete(listener); syncSensorPump(); return; }
-                if (type === 'deviceorientationabsolute') { orientAbsListeners.delete(listener); syncSensorPump(); return; }
-                return origWinRemEvt(type, listener, options);
-              }, 'removeEventListener');
+                if (this === win) {
+                  if (type === 'devicemotion') { motionListeners.delete(listener); syncSensorPump(); return; }
+                  if (type === 'deviceorientation') { orientListeners.delete(listener); syncSensorPump(); return; }
+                  if (type === 'deviceorientationabsolute') { orientAbsListeners.delete(listener); syncSensorPump(); return; }
+                }
+                return origWinRemEvt.apply(this, arguments);
+              }, 'removeEventListener', 2);
             }
 
             try {
               Object.defineProperty(win, 'ondevicemotion', {
-                get: () => motionPropHandler,
-                set: (fn) => { motionPropHandler = typeof fn === 'function' ? fn : null; syncSensorPump(); },
+                get: markNative(() => motionPropHandler, 'get ondevicemotion', 0),
+                set: markNative((fn) => { motionPropHandler = typeof fn === 'function' ? fn : null; syncSensorPump(); }, 'set ondevicemotion', 1),
                 configurable: true
               });
               Object.defineProperty(win, 'ondeviceorientation', {
-                get: () => orientPropHandler,
-                set: (fn) => { orientPropHandler = typeof fn === 'function' ? fn : null; syncSensorPump(); },
+                get: markNative(() => orientPropHandler, 'get ondeviceorientation', 0),
+                set: markNative((fn) => { orientPropHandler = typeof fn === 'function' ? fn : null; syncSensorPump(); }, 'set ondeviceorientation', 1),
                 configurable: true
               });
               Object.defineProperty(win, 'ondeviceorientationabsolute', {
-                get: () => orientAbsPropHandler,
-                set: (fn) => { orientAbsPropHandler = typeof fn === 'function' ? fn : null; syncSensorPump(); },
+                get: markNative(() => orientAbsPropHandler, 'get ondeviceorientationabsolute', 0),
+                set: markNative((fn) => { orientAbsPropHandler = typeof fn === 'function' ? fn : null; syncSensorPump(); }, 'set ondeviceorientationabsolute', 1),
                 configurable: true
               });
             } catch (_) {}

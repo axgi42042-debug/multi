@@ -1012,8 +1012,9 @@ object AndroidDeviceFidelity {
                     }
                   }
                   return new OrigFontFace(family, patchedSource, descriptors);
-                }, 'FontFace');
+                }, 'FontFace', 2, true);
                 WrappedFontFace.prototype = OrigFontFace.prototype;
+                try { Object.defineProperty(OrigFontFace.prototype, 'constructor', { value: WrappedFontFace, writable: true, enumerable: false, configurable: true }); } catch (_) {}
                 Object.defineProperty(win, 'FontFace', { value: WrappedFontFace, writable: true, configurable: true });
               } catch (_) {}
             }
